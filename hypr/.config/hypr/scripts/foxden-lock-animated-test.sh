@@ -53,7 +53,8 @@ def locked():
 
 
 def xray(expected):
-    return [line for line in ipc('getoption', OPTION).splitlines() if line.startswith('bool:')] == [f'bool: {str(expected).lower()}']
+    return [line for line in ipc('getoption', OPTION).splitlines()
+            if line.startswith('bool:')] == [f'bool: {str(expected).lower()}']
 
 
 def set_xray(value):
