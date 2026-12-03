@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
-# Manual preview only. Never bind this to the production lock hotkey.
+# Manual experimental preview ONLY. Do not replace the production lock binding.
 set -Eeuo pipefail
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 command -v python3 >/dev/null || { echo 'Missing requirement: python3' >&2; exit 1; }
-# Replace Bash so signals reach the supervisor even while Hyprlock is running.
 exec python3 - "$script_dir" <<'PY'
 import fcntl
 import json
