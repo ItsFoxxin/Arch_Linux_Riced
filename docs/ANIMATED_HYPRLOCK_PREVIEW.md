@@ -34,7 +34,7 @@ The lock panel is approximately **560 × 610** pixels near the **left bench** on
 
 The tracked launcher enforces these prerequisites **before** it opens a lock:
 
-- Running Hyprland session with `hyprctl`, `hyprlock`, `mpvpaper`, Bash and Python 3.9+ with Linux `pidfd_open` and `pidfd_send_signal` available. Python's JSON parser replaces the launcher's `jq` dependency. The kernel must support pidfds (Linux 5.3+); availability is checked before mutation.
+- Running Hyprland session with `hyprctl`, `hyprlock`, `mpvpaper`, Bash and Python 3.9+ on Linux with `os.pidfd_open`, `signal.pidfd_send_signal`, `O_NOFOLLOW`, `O_DIRECTORY`, `O_CLOEXEC` and compatible runtime kernel support. The supervisor checks API and pidfd availability before compositor mutation. Python's JSON parser replaces the launcher's `jq` dependency. The kernel must support pidfds (Linux 5.3+); availability is checked before mutation.
 - A private, user-owned `XDG_RUNTIME_DIR` and no unresolved preview recovery marker.
 - Exactly **one active monitor**, named `eDP-1`.
 - Current workspace with a positive integer ID; no special workspace.
@@ -52,18 +52,18 @@ The shell entry point now replaces itself with a Python supervisor, retaining th
 
 | State | Entry / transition | Failure behavior |
 | --- | --- | --- |
-| Exclusive guard / preflight | Nonblocking per-user advisory flock on a private runtime inode; verify commands, files, pidfd support, one eDP-1, numbered workspace and xray=false | Reject without compositor changes |
-| Workspace selection | Create exclusive recovery marker before first mutation; focus unique named workspace; check monitor, workspace and reported clients | Attempt verified cleanup |
+| Exclusive guard / preflight | Nonblocking per-user flock on checked runtime inode; validate Python/kernel APIs, commands, files, eDP-1, numbered workspace, xray=false and `hyprctl locked=false` | Reject without compositor changes |
+| Workspace selection | Create exclusive owner-only marker using O_EXCL/O_NOFOLLOW and directory fd; hold descriptor throughout run, check inode/ownership/type/mode before mutation or deletion | Refuse retries if marker exists; tampering causes degraded recovery |
 | Player startup / limited readiness | Start direct child, retain pidfd, observe one second of liveness; recheck monitor/workspace/client snapshot | Attempt verified cleanup; liveness is not opacity |
 | Xray enablement | Record attempted mutation before IPC; verify true; recheck workspace/monitor/clients and player | Attempt verified reset even if enable command failed |
-| Lock invocation | Start Hyprlock in its own session; wait for exit, observe player liveness only | No watchdog changes to lock state; defer launcher signals |
-| Normal completion | Hyprlock returns zero; this is a process result, not independent PAM evidence | Player loss or pending signal produces nonzero launcher status |
-| Cleanup | Verify xray=false before intentional overlay removal; signal/reap only direct child using pidfd; restore recorded workspace only if still on preview workspace and monitor check passes | Preserve recovery marker and report degraded state on unverified steps |
+| Lock invocation | Start Hyprlock in its own session; observe `hyprctl locked=true` within bounded time, and require normal exit plus `locked=false` before cleanup | Abnormal exit, uncertain/timeout lock state, or running lock: preserve xray/player and marker; no watchdog or forced unlock |
+| Normal completion | Hyprlock returns zero after lock state was observed and compositor reports unlocked | These observations do not prove PAM success or continued display opacity |
+| Cleanup | First reject ambiguous lock state; then verify xray=false before signaling direct child via pidfd (or Popen sole-reaper fallback if pidfd acquisition failed); bounded workspace checks immediately before focus | Player exit is not proof that the overlay vanished; compositor state may change after checks; degraded on failed checks |
 | Degraded recovery | Exit 2; do not start another preview while marker exists | Manual recovery only after safe unlock |
 
-IPC commands have a three-second timeout each. The player receives SIGTERM and, only after xray is confirmed false, SIGKILL through its pidfd if needed, with bounded waits. The launcher never signals Hyprlock. The guard inode is never unlinked; the OS releases the advisory lock on exit, including SIGKILL. The recovery marker is created before workspace mutation and removed only after verified cleanup. It is not a stale-PID lock, and its recorded PIDs are diagnostic only. The runtime directory is session-scoped, not durable across reboot or runtime-directory removal.
+IPC commands have a three-second timeout each. The player receives SIGTERM and, only after xray is confirmed false, SIGKILL through its pidfd if needed, with bounded waits. If pidfd acquisition fails immediately after Popen, the sole unreaped direct-child handle can be used for narrow termination in pre-lock recovery; never use process names or marker PIDs to signal. The launcher never signals Hyprlock. The guard inode is never unlinked; the OS releases the advisory lock on exit, including SIGKILL. The recovery marker is created with 0600 permissions, exclusive creation and no symlink following before workspace mutation. The supervisor retains an open descriptor, checks mode/owner/link count and the path's inode/device using a pinned directory fd, then unlinks only that inode after successful process-level cleanup. Same-UID hostile modification and runtime-directory loss remain outside guarantees. It is not a stale-PID lock, and its recorded PIDs are diagnostic only. The runtime directory is session-scoped, not durable across reboot or runtime-directory removal.
 
-Exit codes: 0 = normal process completion and verified cleanup; 1 = prerequisite/launch/player failure or duplicate invocation (cleanup verified if needed); 2 = degraded or unresolved recovery; 128 + signal = interrupted launcher with verified cleanup (e.g. 143 for SIGTERM). A degraded result takes precedence over other exit codes.
+Exit codes: 0 = normal process-level completion with observed compositor unlocked and xray=false, not verified authentication or visual coverage; 1 = prerequisite/launch/player failure or duplicate invocation (cleanup completed at process level if needed); 2 = degraded/unresolved recovery; 128 + signal = interrupted launcher with process-level cleanup (e.g. 143 for SIGTERM). A degraded result takes precedence over other exit codes.
 
 ### Failure model and unresolved confidentiality risks
 
@@ -72,13 +72,15 @@ Exit codes: 0 = normal process completion and verified cleanup; 1 = prerequisite
 | Missing/unreadable media or config | Fail before workspace/xray changes; file readability does not prove decodability |
 | Player startup failure or exit before locking | Abort and attempt cleanup; a race between last liveness check and lock startup remains |
 | Player exits during lock | Warn; do not alter lock state; wait for Hyprlock to exit. Underlying content may be visible |
-| Hyprlock spawn error | Attempt verified cleanup; nonzero child exit is treated as ambiguous and workspace restoration deferred |
+| Hyprlock spawn error | If no lock was started, cleanup only while compositor reports unlocked; if lock was started but exits abnormally, or never visibly enters lock state, preserve xray, video and marker without automatic removal/restoration |
 | Launcher SIGINT/SIGTERM/SIGHUP | Record signal; before lock, abort at checkpoint; while lock runs, defer until exit. Separate child sessions reduce terminal process-group signal propagation, not arbitrary external signals |
 | SIGKILL, power loss, interpreter failure | No guaranteed cleanup; surviving overlay/lock and xray may persist; marker may survive within the runtime directory |
 | IPC failure or reset not verified | Do not intentionally remove live overlay or restore workspace; report degraded recovery |
-| Monitor/workspace changes | Check snapshots before locking and during cleanup; do not override unexpected workspace; changes during lock are not prevented or monitored |
+| Monitor/workspace changes | Check snapshots before locking, during cleanup and immediately before workspace dispatch; leave marker and report degraded on mismatch. IPC snapshots/dispatch are not atomic; external changes still race after the last check |
 | Duplicate launch | Reject while flock held; unresolved marker also blocks retries |
-| Player forks/detaches or renderer stalls | Direct child pidfd does not track arbitrary descendants or prove video output; real mpvpaper foreground behavior remains to be validated |
+| Player forks/detaches or renderer stalls | Direct child exit does not verify compositor layer removal or visual opacity; detached descendants or compositor layers may remain; real mpvpaper foreground and Hyprland IPC semantics require later independent runtime review |
+
+**F-01–F-07 correction disposition:** F-01: bounded by observed compositor lock state and abnormal-exit inhibition, not proof of PAM or fail-closed security; F-02: narrower immediate checks, async race remains; F-03: directory-fd, inode, type, mode, owner and exclusive marker checks; F-04: no assertion of confirmed overlay removal; F-05: unreaped direct-child fallback on pidfd acquisition error; F-06: process-level diagnostics only; F-07: fail-before-mutation Linux/Python/pidfd API checks and mocked failure regression. These are source-level mitigations, not independent workstation findings.
 
 Xray may render underlying workspace content. A temporary workspace is not an isolation boundary. External video cannot guarantee confidentiality; monitor/workspace changes, player loss, asynchronous compositor state and untrappable failures remain intrinsic risks. Normal authentication success does not establish abnormal-exit security. Static Hyprlock remains the normal lock. Issue #12's production NO-GO remains in force.
 
@@ -89,7 +91,7 @@ From the repository root, on Linux with Python/pidfd support:
     bash -n hypr/.config/hypr/scripts/foxden-lock-animated-test.sh
     python3 -m unittest discover -s tests -p test_animated_lock_preview.py -v
 
-The tests substitute isolated mock executables for hyprctl, mpvpaper and Hyprlock. They cover normal/repeated lifecycle, cleanup idempotence, missing media, concurrent invocation and deferred SIGTERM, owned player isolation, reset ordering, reset failure and retry refusal, player startup failure, nonzero Hyprlock exit, player loss during lock and unexpected workspace. They do not invoke PAM or a real compositor. They do not establish rendering or lock security.
+The tests substitute isolated mock executables for hyprctl, mpvpaper and Hyprlock. They cover normal/repeated lifecycle, cleanup idempotence, missing media, concurrent invocation/deferred SIGTERM, owned-player isolation, xray ordering and failure, player startup/pidfd acquisition failure, abnormal Hyprlock exit (compositor locked and unlocked), lost player during lock, unexpected workspace and restoration races, symlink/replaced/permission-altered recovery markers, unknown lock status and missing pidfd Python API. They do not invoke PAM or a real compositor. They do not establish rendering or lock security.
 
 ## Security and exceptional recovery
 
@@ -102,6 +104,7 @@ The tests substitute isolated mock executables for hyprctl, mpvpaper and Hyprloc
   hyprctl getoption misc:session_lock_xray
   ```
 
+- **Do not interpret process exit as proof of unlock.** For manual recovery, inspect `hyprctl locked` and ensure the compositor reports unlocked, but recognize even that is not independent authentication evidence. On abnormal lock exits, do not automatically disable xray, stop the video or change workspace; consult trusted recovery procedures if lock state is uncertain.
 - After a safe unlock, ensure no preview launcher is active. Inspect the recovery marker at `$XDG_RUNTIME_DIR/foxden-animated-lock.recovery` and verify xray is false using the commands above. If the compositor is unavailable or the state is ambiguous, use a trusted TTY/recovery session; do not force-unlock or kill Hyprlock. Do not remove the overlay while xray is unverified.
 - If a preview player survived, independently establish its identity and ownership before stopping it. Never signal a PID merely because it appears in the marker; never use a broad `pkill mpvpaper`. Restore the original workspace only when safe. After verifying no preview or lock is active, xray=false, no preview-owned player remains and the workspace is safe, acquire the same guard for the manual recovery operation (for example, using `flock -n` on the existing guard file with a command that removes only the recovery marker after the checks). Never unlink the guard inode. If any check is uncertain, leave the marker and seek review.
 - Source rollback before merge: close the draft PR or abandon the isolated branch after preserving any needed work. If later integrated under separate authorization, revert the reviewed Issue #19 commits via a new PR, not a destructive reset. Source rollback does not reset a live compositor; complete safe recovery separately.
