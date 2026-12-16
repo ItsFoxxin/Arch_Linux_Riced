@@ -49,11 +49,11 @@ assets/fetch-assets.sh --from ~/Pictures/Wallpapers/FoxDen --all    # + Medium/M
 assets/fetch-assets.sh --from ~/somewhere --dest ~/Pictures/Wallpapers/FoxDen
 ```
 
-Behaviour guarantees: every file is verified (size and SHA-256) in a private `.fetch-assets.*` directory inside the destination before an atomic `mv` replaces anything; re-running is idempotent (`UNCHANGED`); a differing existing regular file is **refused** unless `--force`, which first preserves it under a unique `NAME.replaced-<UTC>-<pid>[-n]` name (a hard link, or a no-clobber copy) that never overwrites an earlier backup, and does **not** replace the file if that backup cannot be made; symlinks, directories and other non-regular targets are always refused (the remaining selected assets still install); a failed or interrupted fetch leaves nothing behind. Installs are serialized with `flock` on `DEST/.fetch-assets.lock` (an empty file that is safe to keep), so concurrent runs install each asset once and make no spurious backups. `--only` takes literal comma-separated asset ids and is never glob-expanded.
+Behaviour guarantees: every file is verified (size and SHA-256) in a private `.fetch-assets.*` directory inside the destination before an atomic `mv` replaces anything; re-running is idempotent (`UNCHANGED`); a differing existing regular file is **refused** unless `--force`, which first preserves it under a unique `NAME.replaced-<UTC>-<pid>[-n]` name (a hard link, or a no-clobber copy) that never overwrites an earlier backup, and does **not** replace the file if that backup cannot be made; symlinks, directories and other non-regular targets are always refused (the remaining selected assets still install); a failed or interrupted fetch leaves nothing behind. Installs are serialized with `flock` on `DEST/.fetch-assets.lock` (an empty file that is safe to keep), so concurrent runs install each asset once and make no spurious backups. The lock path is never followed through a symlink and never created through one: a symlinked or non-regular lock path is refused with a message (remove it and retry), and if the lock file is replaced while it is being acquired the open is repeated. The lock descriptor is not passed to `curl` or `cp`. `--only` takes literal comma-separated asset ids; it is never glob-expanded and a value containing a newline is rejected.
 
 Exit codes: `0` ok, `1` check failed or an asset failed or was refused, `2` usage, unsafe manifest or unsafe destination, `3` assets unavailable because the manifest is unpublished.
 
-`--base-url https://.../` downloads `<url>/<release_asset>` with `curl` and applies the same verification; a published manifest must also use an `https://` `base_url`. `file://` locations are accepted only when the test-only variable `FOX_DEN_ALLOW_FILE_URLS=1` is set (the unit tests do this; a release manifest never should). Do not point `--base-url` at a source you do not trust to be the intended release.
+`--base-url https://.../` downloads `<url>/<release_asset>` with `curl` and applies the same verification. Transport is **HTTPS only**: a published manifest must use an `https://` `base_url`, `curl` runs with `--proto =https --proto-redir =https` (so redirects cannot leave HTTPS), and no environment variable or option enables `file://` or `http://`. The unit tests use a stand-in `curl` and a synthetic `https://fixture.invalid/...` URL. Do not point `--base-url` at a source you do not trust to be the intended release.
 
 ## Optional silent 1080p desktop encode
 
@@ -73,7 +73,7 @@ Everything installed is a plain file or symlink in the destination:
 1. Remove the symlinks you do not want: `find "$FOX_DEN_ASSET_DIR" -maxdepth 1 -type l -lname 'foxden-*' -print` (review, then delete).
 2. Remove role-named files you installed; originals under legacy names were never touched.
 3. If `--force` replaced a file, restore it from its `NAME.replaced-<UTC>-<pid>[-n]` backup.
-4. Delete any stray `.fetch-assets.*` directory left by a hard kill.
+4. Delete any stray `.fetch-assets.*` directory left by a hard kill (`SIGKILL`, power loss). `SIGINT` and `SIGTERM` clean up after themselves. A `curl` already running when its parent is hard-killed is not cancelled, but it holds no lock and can only write inside the removed work directory.
 
 ## Asset-path interface for Issue #22 (wallpaper lifecycle)
 
@@ -104,7 +104,7 @@ Not proposed for release: `foxden_midnight_animated_v2.mp4` (a legacy asset: unr
 ## Limitations and gates
 
 - Distribution is unpublished; remote download is implemented and fixture-tested only.
-- Needs `python3` (3.11+, for `tomllib`), `sha256sum` and (installs only) `flock`; `curl` only for downloads; `ffmpeg`/`ffprobe` only for encoding.
+- Needs `python3` (3.11+, for `tomllib`), `sha256sum` and (installs only) `flock` and `cmp` (diffutils, used when a backup cannot be a hard link); `curl` only for downloads; `ffmpeg`/`ffprobe` only for encoding.
 - CI covers the fixture tests and syntax checks. It does not run the tool against real media or on a desktop.
 - The CI archive (`git archive` list) does not include `assets/`; changing that is out of scope here.
 - Publication, redistribution rights, and wiring configuration to these paths (Issue #22) are separate approvals.

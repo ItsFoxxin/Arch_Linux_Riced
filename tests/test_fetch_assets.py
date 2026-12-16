@@ -64,7 +64,7 @@ class Fixture:
                 size = {len(data)}
                 sha256 = "{sha(data)}"
             '''))
-        base = f'base_url = "file://{self.release}"' if state == "published" else 'base_url = ""'
+        base = 'base_url = "https://fixture.invalid/release"' if state == "published" else 'base_url = ""'
         self.manifest = self.tmp / "manifest.toml"
         self.manifest.write_text(
             f'schema_version = 1\nasset_set_version = "t"\n[distribution]\nstate = "{state}"\n{base}\n'
@@ -74,6 +74,22 @@ class Fixture:
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
         self.curl_log = self.tmp / "curl.log"
+        self.default_curl()
+
+    def default_curl(self):
+        """Stand-in for curl: serves self.release for https://fixture.invalid/release/<name>.
+
+        It records its arguments and whether the installer lock (fd 9) leaked into it.
+        Nothing else is reachable, so no test touches the network or file:// transport.
+        """
+        self.fake_curl(
+            f'[[ -e /proc/$$/fd/9 ]] && echo LOCK-FD-LEAKED >> "{self.curl_log}"\n'
+            'args=("$@"); url="${args[-1]}"; out=""\n'
+            'for ((i = 0; i < ${#args[@]}; i++)); do [[ "${args[i]}" == --output ]] && out="${args[i+1]}"; done\n'
+            f'case "$url" in https://fixture.invalid/release/*) src="{self.release}/${{url##*/}}" ;; *) exit 7 ;; esac\n'
+            '[[ -f "$src" ]] || exit 22\n'
+            'cp -- "$src" "$out"'
+        )
 
     def fake_curl(self, body):
         script = self.bin / "curl"
@@ -83,7 +99,6 @@ class Fixture:
     def run(self, *args, env=None, cwd=None):
         environment = {**os.environ, "HOME": str(self.tmp / "home"), "PATH": f"{self.bin}:{os.environ['PATH']}"}
         environment.pop("FOX_DEN_ASSET_DIR", None)
-        environment["FOX_DEN_ALLOW_FILE_URLS"] = "1"  # fixture releases are file:// only
         environment.update(env or {})
         return subprocess.run(
             [str(FETCH), "--manifest", str(self.manifest), "--dest", str(self.dest), *args],
@@ -137,7 +152,7 @@ class FetchAssetsTests(unittest.TestCase):
         self.assertIn("MISSING", result.stdout)
         self.assertFalse(f.dest.exists(), "check mode created the destination")
         self.assertFalse(f.curl_log.exists(), "check mode used the network")
-        (f.bin / "curl").unlink()
+        f.default_curl()
         self.assertEqual(f.run().returncode, 0)
         self.assertEqual(f.run("--check").returncode, 0)
         before = {p.name: p.stat().st_mtime_ns for p in f.dest.iterdir()}
@@ -303,7 +318,7 @@ class FetchAssetsTests(unittest.TestCase):
         other = f.tmp / "elsewhere"
         result = subprocess.run([str(FETCH), "--manifest", str(f.manifest), "--only", "desktop-max"],
                                 capture_output=True, text=True,
-                                env={**os.environ, "FOX_DEN_ASSET_DIR": str(other), "FOX_DEN_ALLOW_FILE_URLS": "1"})
+                                env={**os.environ, "FOX_DEN_ASSET_DIR": str(other), "PATH": f"{f.bin}:{os.environ['PATH']}"})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((other / "max.mp4").is_file())
 
@@ -344,9 +359,9 @@ class FetchAssetsTests(unittest.TestCase):
         f = Fixture(self)
         procs = [subprocess.Popen([str(FETCH), "--manifest", str(f.manifest), "--dest", str(f.dest), "--all"],
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                  env={**os.environ, "FOX_DEN_ALLOW_FILE_URLS": "1", "HOME": str(f.tmp)})
+                                  env={**os.environ, "HOME": str(f.tmp), "PATH": f"{f.bin}:{os.environ['PATH']}"})
                  for _ in range(6)]
-        results = [(p.wait(), p.stdout.read(), p.stderr.read()) for p in procs]
+        results = [(p.returncode, *out) for p in procs for out in [p.communicate()]]
         for code, _out, err in results:
             self.assertEqual(code, 0, err)
         self.assertEqual(sum(out.count("INSTALLED") for _c, out, _e in results), 3, "each asset installed once")
@@ -406,16 +421,32 @@ class FetchAssetsTests(unittest.TestCase):
                 self.assertFalse(f.dest.exists() and any(f.dest.iterdir()))
         self.assertEqual(f.run("--only", "desktop-max,desktop-static", cwd=cwd).returncode, 0)
 
-    def test_published_release_urls_must_be_https(self):
-        f = Fixture(self)  # manifest base_url is file://
-        result = f.run(env={"FOX_DEN_ALLOW_FILE_URLS": ""})
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("https", result.stderr)
-        self.assertFalse(f.dest.exists())
-        result = f.run("--base-url", f"file://{f.release}", env={"FOX_DEN_ALLOW_FILE_URLS": ""})
-        self.assertEqual(result.returncode, 2)
-        result = f.run("--base-url", "http://example.test/r", env={"FOX_DEN_ALLOW_FILE_URLS": "1"})
-        self.assertEqual(result.returncode, 2)
+    def test_published_release_urls_must_be_https_and_no_environment_changes_that(self):
+        for env in ({}, {"FOX_DEN_ALLOW_FILE_URLS": "1"}, {"FOX_DEN_ALLOW_FILE_URLS": "true"}):
+            for bad in (f"file://{Path(tempfile.gettempdir())}", "http://fixture.invalid/release", "ftp://x/y"):
+                with self.subTest(env=env, url=bad):
+                    f = Fixture(self)
+                    result = f.run("--base-url", bad, env=env)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("https", result.stderr)
+                    self.assertFalse(f.dest.exists())
+                    self.assertFalse(f.curl_log.exists(), "curl must not be reached")
+                    f.manifest.write_text(f.manifest.read_text().replace("https://fixture.invalid/release", bad))
+                    result = f.run(env=env)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("https", result.stderr)
+                    self.assertFalse(f.curl_log.exists())
+
+    def test_curl_is_restricted_to_https_including_redirects(self):
+        f = Fixture(self)
+        self.assertEqual(f.run("--only", "desktop-max", env={"FOX_DEN_ALLOW_FILE_URLS": "1"}).returncode, 0)
+        log = f.curl_log.read_text()
+        self.assertIn("--proto =https ", log)
+        self.assertIn("--proto-redir =https", log)
+        self.assertNotIn("file://", log)
+        self.assertNotIn("LOCK-FD-LEAKED", log, "curl must not inherit the installer lock")
+        sources = "".join(p.read_text() for p in (ROOT / "assets").glob("*") if p.suffix in {".sh", ".py"})
+        self.assertNotIn("ALLOW_FILE_URLS", sources)
 
     def test_duplicate_release_asset_is_rejected(self):
         f = Fixture(self)
@@ -433,8 +464,7 @@ class FetchAssetsTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2, path)
             self.assertFalse(Path(path).exists())
             read = subprocess.run([str(FETCH), "--manifest", str(f.manifest), "--dest", path, "--check"],
-                                  capture_output=True, text=True,
-                                  env={**os.environ, "FOX_DEN_ALLOW_FILE_URLS": "1"})
+                                  capture_output=True, text=True)
             self.assertEqual(read.returncode, 1, "read-only inspection is not restricted")
             self.assertFalse(Path(path).exists())
 
@@ -451,6 +481,96 @@ class FetchAssetsTests(unittest.TestCase):
         self.assertEqual((result.returncode, result.stdout), (1, ""))
         self.assertFalse(f.dest.exists())
         self.assertFalse(f.curl_log.exists())
+
+
+    # ---- lock hardening, --only newline, symlink diagnostics ----
+    def test_symlinked_lock_path_is_refused_and_creates_nothing(self):
+        f = Fixture(self)
+        f.dest.mkdir()
+        victim = f.tmp / "victim"
+        victim.write_text("keep")
+        created = f.tmp / "created-through-link"
+        for target in (victim, created):
+            lock = f.dest / ".fetch-assets.lock"
+            lock.symlink_to(target)
+            result = f.run()
+            self.assertEqual(result.returncode, 2, target)
+            self.assertIn("symlinked lock path", result.stderr)
+            self.assertEqual(victim.read_text(), "keep")
+            self.assertFalse(created.exists(), "dangling lock symlink must not create its target")
+            self.assertFalse((f.dest / "max.mp4").exists())
+            lock.unlink()
+
+    def test_nonregular_lock_path_is_refused_with_a_clear_message(self):
+        f = Fixture(self)
+        (f.dest / ".fetch-assets.lock").mkdir(parents=True)
+        result = f.run()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("non-regular lock path", result.stderr)
+        self.assertFalse((f.dest / "max.mp4").exists())
+
+    def test_lock_serializes_and_times_out_cleanly_while_held(self):
+        f = Fixture(self)
+        f.dest.mkdir()
+        lock = f.dest / ".fetch-assets.lock"
+        holder = subprocess.Popen(["flock", str(lock), "sleep", "5"])
+        self.addCleanup(lambda: (holder.kill(), holder.wait()))
+        for _ in range(50):  # wait until the holder owns the lock
+            if lock.exists() and subprocess.run(["flock", "-n", str(lock), "true"]).returncode != 0:
+                break
+            subprocess.run(["sleep", "0.1"])
+        result = f.run(env={"FOX_DEN_LOCK_TIMEOUT": "1"})
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("holds", result.stderr)
+        self.assertFalse((f.dest / "max.mp4").exists())
+        self.assertEqual(f.leftovers(), [])
+
+    def test_lock_replaced_during_acquisition_is_detected(self):
+        f = Fixture(self)
+        f.dest.mkdir()
+        lock = f.dest / ".fetch-assets.lock"
+        lock.write_text("")
+        # A flock shim that swaps the lock file for a new inode right after the
+        # first acquisition, as a concurrent cleaner would.
+        real = shutil.which("flock")
+        marker = f.tmp / "swapped"
+        calls = f.tmp / "flock.calls"
+        self.fake_tool(f, "flock", f'echo call >> "{calls}"\nif [[ ! -e "{marker}" ]]; then touch "{marker}"; "{real}" "$@"; rc=$?; rm -f "{lock}"; : > "{lock}"; exit $rc; fi\nexec "{real}" "$@"')
+        result = f.run("--only", "desktop-max")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(marker.exists(), "the swap must have happened")
+        self.assertEqual(calls.read_text().count("call"), 2, "the replaced lock must be re-acquired")
+        self.assertTrue((f.dest / "max.mp4").is_file())
+
+    def test_only_rejects_newlines_instead_of_truncating(self):
+        f = Fixture(self)
+        for value in ("desktop-max\n*", "desktop-max\ndesktop-static", "\n"):
+            with self.subTest(value=value):
+                result = f.run("--only", value)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("newline", result.stderr)
+                self.assertFalse(f.dest.exists())
+
+    def test_check_reports_symlinks_and_special_files_accurately(self):
+        f = Fixture(self)
+        f.dest.mkdir()
+        (f.dest / "max.mp4").write_bytes(Fixture.CONTENT["desktop-max"])
+        target = f.tmp / "mine.mp4"
+        target.write_bytes(Fixture.CONTENT["desktop-max"])
+        (f.dest / "max.mp4").unlink()
+        (f.dest / "max.mp4").symlink_to(target)
+        (f.dest / "static.png").mkdir()
+        result = f.run("--check")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("SYMLINK   max.mp4", result.stdout)
+        self.assertIn("SPECIAL   static.png", result.stdout)
+        self.assertNotIn("DIFFERS", result.stdout)
+        self.assertNotIn("checksum do not match", result.stdout)
+
+    def test_lock_file_is_not_inherited_by_download_or_copy_children(self):
+        f = Fixture(self)
+        self.assertEqual(f.run("--only", "desktop-max").returncode, 0)
+        self.assertNotIn("LOCK-FD-LEAKED", f.curl_log.read_text())
 
 
 class RepositoryManifestTests(unittest.TestCase):

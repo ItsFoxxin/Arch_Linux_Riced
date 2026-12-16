@@ -61,8 +61,8 @@ Options:
 
 While the manifest says "unpublished" there is no remote source: use --from.
 System directories are refused for installs (--check, --list and --print-path
-only read and are not restricted). Test fixtures may set FOX_DEN_ALLOW_FILE_URLS=1
-to allow file:// release locations; release manifests never use it.
+only read and are not restricted). Downloads are HTTPS only; no environment
+variable changes that.
 USAGE
 }
 
@@ -76,7 +76,9 @@ while (($#)); do
         --verify) verify_print=1 ;;
         --dest) shift; (($#)) || die "--dest needs a directory"; dest="$1" ;;
         --from) shift; (($#)) || die "--from needs a directory"; from_dir="$1" ;;
-        --only) shift; (($#)) || die "--only needs ids"; only="$1"; only_given=1 ;;
+        --only) shift; (($#)) || die "--only needs ids"
+                [[ "$1" != *$'\n'* ]] || die "--only must not contain a newline"
+                only="$1"; only_given=1 ;;
         --all) select_all=1 ;;
         --force) force=1 ;;
         --no-legacy) legacy_links=0 ;;
@@ -123,7 +125,6 @@ done <<<"$manifest_tsv"
 if [[ -n "$base_url_override" ]]; then
     case "$base_url_override" in
         https://*) ;;
-        file://*) [[ "${FOX_DEN_ALLOW_FILE_URLS:-}" == 1 ]] || die "--base-url must start with https://" ;;
         *) die "--base-url must start with https://" ;;
     esac
     dist_state="published"
@@ -206,7 +207,14 @@ if [[ "$mode" == "check" ]]; then
         if file_ok "$target" "${sizes[i]}" "${shas[i]}"; then
             printf 'OK        %s\n' "${names[i]}"
         elif [[ -e "$target" || -L "$target" ]]; then
-            printf 'DIFFERS   %s (present but size/checksum do not match)\n' "${names[i]}"; ((++failures))
+            if [[ -L "$target" ]]; then
+                printf 'SYMLINK   %s (a symlink; the installer refuses symlinked targets)\n' "${names[i]}"
+            elif [[ ! -f "$target" ]]; then
+                printf 'SPECIAL   %s (not a regular file; the installer refuses it)\n' "${names[i]}"
+            else
+                printf 'DIFFERS   %s (present but size/checksum do not match)\n' "${names[i]}"
+            fi
+            ((++failures))
         elif [[ "$legacy" != "-" ]] && file_ok "$dest/$legacy" "${sizes[i]}" "${shas[i]}"; then
             if ((strict)); then
                 printf 'LEGACY    %s only under legacy name %s\n' "${names[i]}" "$legacy"; ((++failures))
@@ -225,8 +233,30 @@ fi
 [[ -d "$dest" ]] || mkdir -p -- "$dest"
 [[ -w "$dest" ]] || die "destination is not writable: $dest"
 command -v flock >/dev/null 2>&1 || die "missing required command: flock"
-exec 9>>"$dest/.fetch-assets.lock"
-flock -w "${FOX_DEN_LOCK_TIMEOUT:-300}" 9 || die "another fetch-assets run holds $dest/.fetch-assets.lock"
+
+# Destination lock. The path is never followed through a symlink and never
+# created through one: it is created with O_EXCL (noclobber) and opened
+# read-only (flock needs no write access). After opening, and again after the
+# lock is held, the path must still be the same regular file as descriptor 9;
+# otherwise it was replaced and the open is retried, so two installers can never
+# hold locks on different inodes.
+lock="$dest/.fetch-assets.lock"
+lock_ok() { [[ ! -L "$lock" && -f "$lock" ]] && { [[ ! -e /proc/self/fd/9 ]] || [[ "$lock" -ef /proc/self/fd/9 ]]; }; }
+locked=0
+for _attempt in 1 2 3 4 5; do
+    [[ ! -L "$lock" ]] || die "refusing symlinked lock path: $lock (remove it and retry)"
+    if [[ -e "$lock" ]]; then
+        [[ -f "$lock" ]] || die "refusing non-regular lock path: $lock (remove it and retry)"
+    else
+        ( set -C; : >"$lock" ) 2>/dev/null || true # losing a creation race is fine
+    fi
+    exec 9<"$lock" || die "cannot open lock file: $lock"
+    lock_ok || { exec 9<&-; continue; }
+    flock -w "${FOX_DEN_LOCK_TIMEOUT:-300}" 9 || die "another fetch-assets run holds $lock"
+    if lock_ok; then locked=1; break; fi
+    exec 9<&-
+done
+((locked)) || die "lock file $lock keeps changing; refusing to continue"
 work="$(mktemp -d -- "$dest/.fetch-assets.XXXXXX")"
 cleanup() { rm -rf -- "$work"; }
 trap cleanup EXIT
@@ -235,8 +265,6 @@ trap 'exit 143' TERM
 
 unavailable=0
 changed=0
-curl_proto='=https'
-[[ "${FOX_DEN_ALLOW_FILE_URLS:-}" == 1 ]] && curl_proto='=https,file'
 
 # ok | missing | mismatch | special (symlink, directory or other object)
 state_of() { # index
@@ -276,14 +304,15 @@ stage() {
         [[ -z "$src" && "${legacies[i]}" != "-" && -f "$from_dir/${legacies[i]}" ]] && src="$from_dir/${legacies[i]}"
     fi
     if [[ -n "$src" ]]; then
-        cp -- "$src" "$out" || { printf 'FAILED    %s (cannot read %s)\n' "${names[i]}" "$src" >&2; return 1; }
+        cp -- "$src" "$out" 9>&- || { printf 'FAILED    %s (cannot read %s)\n' "${names[i]}" "$src" >&2; return 1; }
     elif [[ "$dist_state" == "published" ]]; then
         command -v curl >/dev/null 2>&1 || { printf 'FAILED    %s (curl not found)\n' "${names[i]}" >&2; return 1; }
         url="${dist_base%/}/${rels[i]}"
+        # 9>&-: the child must not inherit (and so outlive) the installer lock.
         if ! curl --fail --silent --show-error --location \
-                --proto "$curl_proto" --proto-redir '=https' \
+                --proto '=https' --proto-redir '=https' \
                 --connect-timeout 15 --max-time 900 --max-filesize "${sizes[i]}" \
-                --output "$out" -- "$url"; then
+                --output "$out" -- "$url" 9>&-; then
             printf 'FAILED    %s (download failed or interrupted; nothing installed)\n' "${names[i]}" >&2
             return 1
         fi

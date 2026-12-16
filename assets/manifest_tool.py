@@ -3,7 +3,6 @@
 Reads the manifest only. No network, no writes. Any invalid or unsafe value
 exits with status 2 so the shell fetcher never acts on a doubtful manifest.
 """
-import os
 import re
 import sys
 import tomllib
@@ -37,10 +36,9 @@ def load(path):
     if not isinstance(dist, dict) or dist.get("state") not in {"unpublished", "published"}:
         fail("distribution.state must be 'unpublished' or 'published'")
     base_url = dist.get("base_url", "")
-    # file:// release locations exist only for isolated test fixtures.
-    schemes = ("https://", "file://") if os.environ.get("FOX_DEN_ALLOW_FILE_URLS") == "1" else ("https://",)
+    # Release locations are HTTPS only. There is no environment override.
     if dist["state"] == "published":
-        if not isinstance(base_url, str) or not base_url.startswith(schemes):
+        if not isinstance(base_url, str) or not base_url.startswith("https://"):
             fail("a published manifest needs an https:// base_url")
     elif base_url:
         fail("an unpublished manifest must not record a base_url")
