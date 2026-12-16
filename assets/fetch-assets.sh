@@ -9,6 +9,11 @@
 # Exit status: 0 success | 1 check failed or some assets failed
 #              2 usage, unsafe manifest or unsafe destination
 #              3 nothing could be fetched because assets are unpublished
+#
+# Installs are serialized with flock on DEST/.fetch-assets.lock. A replaced file
+# is first preserved under a unique NAME.replaced-<UTC>-<pid>[-n] name; if that
+# backup cannot be made, the file is not replaced. Only regular files are ever
+# replaced: symlinks, directories and other objects are refused.
 set -Eeuo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -18,6 +23,8 @@ mode="install"
 from_dir=""
 base_url_override=""
 only=""
+only_given=0
+only_ids=()
 select_all=0
 force=0
 legacy_links=1
@@ -42,15 +49,20 @@ Options:
                         Sources are only read, never modified or moved.
   --only ID[,ID...]     Select specific assets instead of the default set
   --all                 Select every asset, including optional variants
-  --force               Replace a differing destination file (the old file is
-                        kept as NAME.replaced-YYYYmmddHHMMSS)
+  --force               Replace a differing regular destination file. The old
+                        file is kept as NAME.replaced-<UTC>-<pid>[-n]; if the
+                        backup fails the file is left alone. Symlinks and
+                        directories are always refused.
   --no-legacy           Do not create legacy-name compatibility symlinks
   --strict              With --check, require role filenames (not legacy only)
   --manifest FILE       Use another manifest (default: assets/manifest.toml)
-  --base-url URL        Download from URL/<release_asset> (https:// or file://)
+  --base-url URL        Download from URL/<release_asset> (https:// only)
   -h, --help            Show this help
 
 While the manifest says "unpublished" there is no remote source: use --from.
+System directories are refused for installs (--check, --list and --print-path
+only read and are not restricted). Test fixtures may set FOX_DEN_ALLOW_FILE_URLS=1
+to allow file:// release locations; release manifests never use it.
 USAGE
 }
 
@@ -64,7 +76,7 @@ while (($#)); do
         --verify) verify_print=1 ;;
         --dest) shift; (($#)) || die "--dest needs a directory"; dest="$1" ;;
         --from) shift; (($#)) || die "--from needs a directory"; from_dir="$1" ;;
-        --only) shift; (($#)) || die "--only needs ids"; only="$1" ;;
+        --only) shift; (($#)) || die "--only needs ids"; only="$1"; only_given=1 ;;
         --all) select_all=1 ;;
         --force) force=1 ;;
         --no-legacy) legacy_links=0 ;;
@@ -88,7 +100,8 @@ if [[ "$mode" == "install" ]]; then
     ((EUID != 0)) || die "refusing to run as root; assets are per-user files"
     case "$dest" in
         /|/usr|/usr/*|/etc|/etc/*|/boot|/boot/*|/opt|/opt/*|/var|/var/*|/bin|/bin/*|/sbin|/sbin/*|\
-        /lib|/lib/*|/lib64|/lib64/*|/sys|/sys/*|/proc|/proc/*|/dev|/dev/*|/root|/root/*)
+        /lib|/lib/*|/lib64|/lib64/*|/sys|/sys/*|/proc|/proc/*|/dev|/dev/*|/root|/root/*|\
+        /run|/run/*|/srv|/srv/*)
             die "refusing system destination: $dest (no sudo or system writes)" ;;
     esac
 fi
@@ -109,8 +122,9 @@ done <<<"$manifest_tsv"
 
 if [[ -n "$base_url_override" ]]; then
     case "$base_url_override" in
-        https://*|file://*) ;;
-        *) die "--base-url must start with https:// or file://" ;;
+        https://*) ;;
+        file://*) [[ "${FOX_DEN_ALLOW_FILE_URLS:-}" == 1 ]] || die "--base-url must start with https://" ;;
+        *) die "--base-url must start with https://" ;;
     esac
     dist_state="published"
     dist_base="$base_url_override"
@@ -119,21 +133,27 @@ fi
 # ---- selection ---------------------------------------------------------------
 selected() { # index
     local i="$1" id
-    if [[ -n "$only" ]]; then
-        for id in ${only//,/ }; do [[ "$id" == "${ids[i]}" ]] && return 0; done
+    if ((only_given)); then
+        for id in "${only_ids[@]}"; do [[ "$id" == "${ids[i]}" ]] && return 0; done
         return 1
     fi
     ((select_all)) && return 0
     [[ "${defaults[i]}" == "1" ]]
 }
 
-if [[ -n "$only" ]]; then
-    for want in ${only//,/ }; do
+# --only is split on commas only and every id is validated literally; nothing is
+# word-split or glob-expanded.
+if ((only_given)); then
+    IFS=',' read -r -a only_ids <<<"$only"
+    ((${#only_ids[@]})) || die "--only needs at least one asset id"
+    for want in "${only_ids[@]}"; do
+        [[ "$want" =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]] || die "invalid asset id in --only: $want"
         found=0
         for id in "${ids[@]}"; do [[ "$id" == "$want" ]] && found=1; done
         ((found)) || die "unknown asset id: $want"
     done
 fi
+[[ -z "$from_dir" || -d "$from_dir" ]] || die "--from directory not found: $from_dir"
 
 hash_of() { sha256sum -- "$1" | cut -d' ' -f1; }
 size_of() { stat -c %s -- "$1"; }
@@ -204,6 +224,9 @@ fi
 # ---- install -----------------------------------------------------------------
 [[ -d "$dest" ]] || mkdir -p -- "$dest"
 [[ -w "$dest" ]] || die "destination is not writable: $dest"
+command -v flock >/dev/null 2>&1 || die "missing required command: flock"
+exec 9>>"$dest/.fetch-assets.lock"
+flock -w "${FOX_DEN_LOCK_TIMEOUT:-300}" 9 || die "another fetch-assets run holds $dest/.fetch-assets.lock"
 work="$(mktemp -d -- "$dest/.fetch-assets.XXXXXX")"
 cleanup() { rm -rf -- "$work"; }
 trap cleanup EXIT
@@ -212,6 +235,36 @@ trap 'exit 143' TERM
 
 unavailable=0
 changed=0
+curl_proto='=https'
+[[ "${FOX_DEN_ALLOW_FILE_URLS:-}" == 1 ]] && curl_proto='=https,file'
+
+# ok | missing | mismatch | special (symlink, directory or other object)
+state_of() { # index
+    local t="$dest/${names[$1]}"
+    if [[ -L "$t" ]]; then printf special; return; fi
+    [[ -e "$t" ]] || { printf missing; return; }
+    [[ -f "$t" ]] || { printf special; return; }
+    if file_ok "$t" "${sizes[$1]}" "${shas[$1]}"; then printf ok; else printf mismatch; fi
+}
+
+# Preserve $1 under a name that does not exist yet; print the name. A hard link
+# is atomic and cannot overwrite; without hard links fall back to a no-clobber copy.
+make_backup() {
+    local target="$1" stamp n=0 candidate
+    stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+    while ((n < 1000)); do
+        candidate="$target.replaced-$stamp-$$"
+        ((n == 0)) || candidate+="-$n"
+        if [[ -e "$candidate" || -L "$candidate" ]]; then ((++n)); continue; fi
+        if ln -- "$target" "$candidate" 2>/dev/null; then printf '%s' "$candidate"; return 0; fi
+        if cp -p --no-clobber -- "$target" "$candidate" 2>/dev/null && cmp -s -- "$target" "$candidate"; then
+            printf '%s' "$candidate"; return 0
+        fi
+        rm -f -- "$candidate"
+        return 1
+    done
+    return 1
+}
 
 # Stage a verified copy of asset $1 at "$work/<name>". Returns 0 when staged,
 # 1 on failure (reported), 3 when no source exists at all.
@@ -228,7 +281,7 @@ stage() {
         command -v curl >/dev/null 2>&1 || { printf 'FAILED    %s (curl not found)\n' "${names[i]}" >&2; return 1; }
         url="${dist_base%/}/${rels[i]}"
         if ! curl --fail --silent --show-error --location \
-                --proto '=https,file' --proto-redir '=https' \
+                --proto "$curl_proto" --proto-redir '=https' \
                 --connect-timeout 15 --max-time 900 --max-filesize "${sizes[i]}" \
                 --output "$out" -- "$url"; then
             printf 'FAILED    %s (download failed or interrupted; nothing installed)\n' "${names[i]}" >&2
@@ -266,15 +319,21 @@ link_legacy() { # index
 for i in "${!ids[@]}"; do
     selected "$i" || continue
     target="$dest/${names[i]}"
-    if file_ok "$target" "${sizes[i]}" "${shas[i]}"; then
-        printf 'UNCHANGED %s\n' "${names[i]}"
-        link_legacy "$i"
-        continue
-    fi
-    if [[ -e "$target" || -L "$target" ]] && ((! force)); then
-        printf 'REFUSED   %s exists but differs; keeping it (use --force to replace)\n' "${names[i]}" >&2
-        ((++failures)); continue
-    fi
+    state="$(state_of "$i")"
+    case "$state" in
+        ok)
+            printf 'UNCHANGED %s\n' "${names[i]}"
+            link_legacy "$i"
+            continue ;;
+        special)
+            printf 'REFUSED   %s is not a regular file (symlink, directory or other); left untouched\n' "${names[i]}" >&2
+            ((++failures)); continue ;;
+        mismatch)
+            if ((! force)); then
+                printf 'REFUSED   %s exists but differs; keeping it (use --force to replace)\n' "${names[i]}" >&2
+                ((++failures)); continue
+            fi ;;
+    esac
     rc=0; stage "$i" || rc=$?
     case "$rc" in
         0) ;;
@@ -282,12 +341,17 @@ for i in "${!ids[@]}"; do
         *) ((++failures)); continue ;;
     esac
     chmod 0644 -- "$work/${names[i]}.part"
-    if [[ -e "$target" || -L "$target" ]]; then
-        backup="$target.replaced-$(date +%Y%m%d%H%M%S)"
-        cp -p -- "$target" "$backup"
+    if [[ "$state" == mismatch ]]; then
+        if ! backup="$(make_backup "$target")"; then
+            printf 'FAILED    %s (could not preserve the existing file; not replaced)\n' "${names[i]}" >&2
+            rm -f -- "$work/${names[i]}.part"; ((++failures)); continue
+        fi
         printf 'BACKUP    %s\n' "$backup"
     fi
-    mv -f -- "$work/${names[i]}.part" "$target"
+    if ! mv -fT -- "$work/${names[i]}.part" "$target"; then
+        printf 'FAILED    %s (could not install)\n' "${names[i]}" >&2
+        ((++failures)); continue
+    fi
     printf 'INSTALLED %s\n' "${names[i]}"
     ((++changed))
     link_legacy "$i"

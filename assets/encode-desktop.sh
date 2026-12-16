@@ -5,8 +5,15 @@
 # is only read; the output must be a different path and an existing output is
 # never overwritten unless --force is given. The result is written to a
 # temporary file and moved into place atomically after it is probed.
+#
+# Output protection: the output must be a new or existing regular file that is
+# not a symlink, not a manifest asset or legacy alias (by name or by identity),
+# and not the input. --force replaces only such a derived file. Scaling covers
+# the target and CENTER-CROPS any excess, so a non-16:9 source loses its edges.
 set -Eeuo pipefail
 
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+manifest="$script_dir/manifest.toml"
 dir="${FOX_DEN_ASSET_DIR:-$HOME/Pictures/Wallpapers/FoxDen}"
 input=""
 output=""
@@ -21,10 +28,13 @@ Usage: assets/encode-desktop.sh [--input FILE] [--output FILE] [options]
 
   --input FILE    Source video (default: foxden-desktop-max.mp4, or the legacy
                   foxden_max_animation_wallpaper, in $FOX_DEN_ASSET_DIR)
-  --output FILE   Result (default: foxden-desktop-max-1080p.mp4 beside the input)
+  --output FILE   Result (default: foxden-desktop-max-1080p.mp4 beside the input).
+                  Never a symlink, directory, system path or manifest asset name.
   --size WxH      Output size (default 1920x1080)
   --crf N         x264 quality 14-30 (default 20; lower is larger)
-  --force         Replace an existing output file
+  --force         Replace an existing derived output (regular file only)
+
+Scaling covers the target size and center-crops the excess (no letterbox bars).
 USAGE
 }
 die() { printf 'encode-desktop: %s\n' "$*" >&2; exit 2; }
@@ -46,7 +56,8 @@ done
 
 [[ "$crf" =~ ^[0-9]+$ ]] || die "--crf must be 14-30"
 ((crf >= 14 && crf <= 30)) || die "--crf must be 14-30"
-for tool in ffmpeg ffprobe; do
+((width % 2 == 0 && height % 2 == 0)) || die "--size must have even width and height for yuv420p"
+for tool in python3 ffmpeg ffprobe; do
     command -v "$tool" >/dev/null 2>&1 || die "missing required command: $tool"
 done
 
@@ -58,23 +69,52 @@ fi
 [[ -n "$input" && -s "$input" ]] || die "missing or empty source video (run assets/fetch-assets.sh first)"
 input="$(realpath -- "$input")"
 [[ -n "$output" ]] || output="$(dirname -- "$input")/foxden-desktop-max-1080p.mp4"
-output="$(realpath -m -- "$output")"
-[[ "$input" != "$output" ]] || die "output must differ from input (originals are preserved)"
+[[ "$output" != */ ]] || die "output must be a file path, not a directory: $output"
+
+# Resolve the parent directory only. The final component is never dereferenced.
+out_name="$(basename -- "$output")"
+out_dir="$(realpath -m -- "$(dirname -- "$output")")"
+output="$out_dir/$out_name"
+case "$out_dir" in
+    /|/usr|/usr/*|/etc|/etc/*|/boot|/boot/*|/opt|/opt/*|/var|/var/*|/bin|/bin/*|/sbin|/sbin/*|\
+    /lib|/lib/*|/lib64|/lib64/*|/sys|/sys/*|/proc|/proc/*|/dev|/dev/*|/root|/root/*|\
+    /run|/run/*|/srv|/srv/*)
+        die "refusing system directory for output: $out_dir" ;;
+esac
+
+protected="$(python3 -I "$script_dir/manifest_tool.py" names "$manifest")" || die "cannot read the asset manifest"
+[[ "$output" != "$input" ]] || die "output must differ from input (originals are preserved)"
+[[ ! -L "$output" ]] || die "refusing symlink output: $output"
+if [[ -e "$output" ]]; then
+    [[ -f "$output" ]] || die "refusing non-regular output: $output"
+    [[ ! "$output" -ef "$input" ]] || die "output is the same file as the input"
+fi
+while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
+    [[ "$out_name" != "$name" ]] || die "refusing to write over manifest asset name: $name"
+    if [[ -e "$output" ]]; then
+        for where in "$out_dir" "$(dirname -- "$input")" "$dir"; do
+            [[ ! -e "$where/$name" || ! "$output" -ef "$where/$name" ]] || die "output is the same file as asset $name"
+        done
+    fi
+done <<<"$protected"
 if [[ -e "$output" ]] && ((! force)); then
     die "output exists: $output (use --force to replace)"
 fi
 
-mkdir -p -- "$(dirname -- "$output")"
-tmp="$(mktemp -- "$(dirname -- "$output")/.encode-desktop.XXXXXX.mp4")"
+mkdir -p -- "$out_dir"
+tmp="$(mktemp -- "$out_dir/.encode-desktop.XXXXXX.mp4")"
 trap 'rm -f -- "$tmp"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
 # Scale to cover the target, then crop: no letterbox bars. -an drops audio.
-ffmpeg -hide_banner -nostdin -loglevel error -y -i "$input" \
+if ! ffmpeg -hide_banner -nostdin -loglevel error -y -i "$input" \
     -map 0:v:0 -an \
     -vf "scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1,format=yuv420p" \
-    -c:v libx264 -preset medium -crf "$crf" -movflags +faststart -f mp4 "$tmp"
+    -c:v libx264 -preset medium -crf "$crf" -movflags +faststart -f mp4 "$tmp"; then
+    die "ffmpeg could not encode $input; no output written"
+fi
 
 probe="$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,width,height \
     -of csv=p=0 -- "$tmp")"
@@ -84,6 +124,6 @@ if [[ -n "$(ffprobe -v error -select_streams a -show_entries stream=index -of cs
 fi
 
 chmod 0644 -- "$tmp"
-mv -f -- "$tmp" "$output"
+mv -fT -- "$tmp" "$output"
 trap - EXIT
 printf 'Wrote %s (%s bytes)\n' "$output" "$(stat -c %s -- "$output")"

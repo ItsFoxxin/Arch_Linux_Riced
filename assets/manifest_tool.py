@@ -3,6 +3,7 @@
 Reads the manifest only. No network, no writes. Any invalid or unsafe value
 exits with status 2 so the shell fetcher never acts on a doubtful manifest.
 """
+import os
 import re
 import sys
 import tomllib
@@ -36,8 +37,10 @@ def load(path):
     if not isinstance(dist, dict) or dist.get("state") not in {"unpublished", "published"}:
         fail("distribution.state must be 'unpublished' or 'published'")
     base_url = dist.get("base_url", "")
+    # file:// release locations exist only for isolated test fixtures.
+    schemes = ("https://", "file://") if os.environ.get("FOX_DEN_ALLOW_FILE_URLS") == "1" else ("https://",)
     if dist["state"] == "published":
-        if not isinstance(base_url, str) or not base_url.startswith(("https://", "file://")):
+        if not isinstance(base_url, str) or not base_url.startswith(schemes):
             fail("a published manifest needs an https:// base_url")
     elif base_url:
         fail("an unpublished manifest must not record a base_url")
@@ -46,7 +49,7 @@ def load(path):
     assets = data.get("asset")
     if not isinstance(assets, list) or not assets:
         fail("no [[asset]] entries")
-    seen_ids, seen_names = set(), set()
+    seen_ids, seen_names, seen_releases = set(), set(), set()
     for asset in assets:
         ident = asset.get("id")
         if not isinstance(ident, str) or not SAFE_ID.fullmatch(ident):
@@ -56,6 +59,9 @@ def load(path):
         seen_ids.add(ident)
         names = [safe_name(asset.get("filename"), f"{ident} filename"),
                  safe_name(asset.get("release_asset"), f"{ident} release_asset")]
+        if asset["release_asset"] in seen_releases:
+            fail(f"duplicate release_asset: {asset['release_asset']}")
+        seen_releases.add(asset["release_asset"])
         legacy = asset.get("legacy_filename", "")
         if legacy:
             names.append(safe_name(legacy, f"{ident} legacy_filename"))
@@ -79,10 +85,15 @@ def load(path):
 
 
 def main(argv):
-    if len(argv) != 3 or argv[1] not in {"validate", "tsv"}:
-        print("usage: manifest_tool.py validate|tsv MANIFEST", file=sys.stderr)
+    if len(argv) != 3 or argv[1] not in {"validate", "tsv", "names"}:
+        print("usage: manifest_tool.py validate|tsv|names MANIFEST", file=sys.stderr)
         return 2
     data = load(argv[2])
+    if argv[1] == "names":  # every filename the tooling must never overwrite
+        protected = set()
+        for a in data["asset"]:
+            protected.update({a["filename"], a["release_asset"], a.get("legacy_filename", "")} - {""})
+        print("\n".join(sorted(protected)))
     if argv[1] == "tsv":
         dist = data["distribution"]
         print("\t".join(["D", dist["state"], dist.get("base_url", "")]))
