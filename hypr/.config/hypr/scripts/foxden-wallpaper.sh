@@ -36,6 +36,8 @@ mpv_options="${FOX_DEN_WALLPAPER_MPV_OPTIONS:-no-audio --loop-file=inf}"
 self="$(readlink -f -- "${BASH_SOURCE[0]}")"
 self_name="foxden-wallpaper"
 runtime_root=""   # set by init_runtime: <base>/<session id>
+lockfd=""         # set once the session lock is held
+max_worker_restarts="${FOX_DEN_WALLPAPER_MAX_WORKER_RESTARTS:-3}"
 
 usage() {
     cat <<'USAGE'
@@ -55,6 +57,10 @@ Environment:
   FOX_DEN_ASSET_RESOLVER         path to assets/fetch-assets.sh, when installed
   FOX_DEN_WALLPAPER_MAX_FAILURES consecutive fast failures per output (5)
   FOX_DEN_WALLPAPER_WATCH_INTERVAL seconds between ownership/compositor checks (2)
+  FOX_DEN_WALLPAPER_MAX_WORKER_RESTARTS restarts of a crashed per-output worker (3)
+  FOX_DEN_WALLPAPER_RUNTIME_DIR  runtime base directory (default $XDG_RUNTIME_DIR/foxden-wallpaper).
+                                 Must be absolute, free of symlinks and "..", owned by you, and either
+                                 absent, empty or previously created by this script; anything else is refused.
 USAGE
 }
 
@@ -70,7 +76,7 @@ die() { printf '%s: %s\n' "$self_name" "$1" >&2; exit "${2:-1}"; }
 is_uint() { [[ "$1" =~ ^[0-9]+$ ]]; }
 is_num() { [[ "$1" =~ ^[0-9]+(\.[0-9]+)?$ ]]; }
 for setting in "$max_failures" "$stable_seconds" "$retry_delay" "$retry_cap" \
-               "$compositor_failures" "$detect_attempts" "$resolver_timeout"; do
+               "$compositor_failures" "$detect_attempts" "$resolver_timeout" "$max_worker_restarts"; do
     is_uint "$setting" || die "numeric setting expected, got: $setting" 2
 done
 for setting in "$watch_interval" "$detect_delay" "$orphan_wait" "$static_settle" "$term_grace"; do
@@ -134,6 +140,58 @@ terminate_owned() { # pid start
     done
 }
 
+# Run a command with the session-lock descriptor closed, so a long-lived child can
+# never keep the lock alive after the process that owns it has gone.
+nolock() {
+    if [[ -n "$lockfd" ]]; then "$@" {lockfd}>&-; else "$@"; fi
+}
+
+# Prints the HYPRLAND_INSTANCE_SIGNATURE in a process's environment.
+# Returns 1 if the environment cannot be read, 2 if the variable is absent.
+env_signature() { # pid
+    local e found=""
+    [[ -r "/proc/$1/environ" ]] || return 1
+    while IFS= read -r -d '' e; do
+        [[ "$e" == HYPRLAND_INSTANCE_SIGNATURE=* ]] && found="${e#*=}"
+    done < <(cat -- "/proc/$1/environ" 2>/dev/null || true)
+    [[ -n "$found" ]] || return 2
+    printf '%s\n' "$found"
+}
+
+# Sanity check on top of the exact pid + start-time match: the program is mpvpaper
+# (its comm, or one of its first two arguments for a wrapper/script launch).
+is_mpvpaper() {
+    local comm arg n=0
+    comm="$(cat -- "/proc/$1/comm" 2>/dev/null || true)"
+    [[ "$comm" == mpvpaper ]] && return 0
+    while IFS= read -r -d '' arg; do
+        [[ "$(basename -- "$arg")" == mpvpaper ]] && return 0
+        ((++n < 2)) || break
+    done < <(cat -- "/proc/$1/cmdline" 2>/dev/null || true)
+    return 1
+}
+
+# A record may be stale or planted, so it is never trusted on its own. A recorded
+# player is terminated only if pid + start time still match AND it is mpvpaper AND
+# its environment names this Hyprland session.
+owned_player_ok() { # pid start
+    proc_alive "$1" "$2" || return 1
+    is_mpvpaper "$1" || return 1
+    [[ "$(env_signature "$1" 2>/dev/null || true)" == "$sid" ]]
+}
+
+terminate_recorded_player() { # record-file; always removes the record
+    if read_record "$1"; then
+        if owned_player_ok "$rec_pid" "$rec_start"; then
+            log "stopping recorded mpvpaper pid $rec_pid"
+            terminate_owned "$rec_pid" "$rec_start"
+        elif proc_alive "$rec_pid" "$rec_start"; then
+            log "recorded pid $rec_pid is not this session's mpvpaper; leaving it alone"
+        fi
+    fi
+    rm -f -- "$1"
+}
+
 # ---- asset resolution ----------------------------------------------------------
 # Role filename, then legacy filename. This table is only the fallback used when
 # the asset resolver (assets/fetch-assets.sh) is not installed or unusable; it
@@ -168,7 +226,7 @@ resolve_asset() {
         out_file="$(mktemp)"
         rc=0
         # Output goes to a file, not a pipe, so a stray grandchild cannot block us.
-        FOX_DEN_ASSET_DIR="$asset_dir" timeout -k 1 "$resolver_timeout" "$resolver" --print-path "$id" \
+        nolock env FOX_DEN_ASSET_DIR="$asset_dir" timeout -k 1 "$resolver_timeout" "$resolver" --print-path "$id" \
             >"$out_file" 2>/dev/null </dev/null || rc=$?
         if ((rc == 124 || rc == 137)); then
             resolver_disabled=1
@@ -231,15 +289,53 @@ check_session() {
 }
 
 runtime_base=""
+runtime_magic="foxden-wallpaper-runtime-v1"
+session_magic="foxden-wallpaper-session-v1"
+
+marker_ok() { # file expected-content
+    [[ -f "$1" && ! -L "$1" && -O "$1" ]] && [[ "$(head -c 128 -- "$1" 2>/dev/null)" == "$2" ]]
+}
+
+# Validate the runtime base. An override is accepted only when it cannot make this
+# script touch anything it did not create: absolute, normalised (no "..", ".", or
+# symlink components), owned by the user, and absent, empty, or already marked as
+# a foxden-wallpaper runtime directory.
+validate_runtime_base() { # base is_override
+    local base="$1" override="$2" parent entries
+    [[ "$base" == /* && "$base" != "/" ]] || die "runtime directory must be an absolute path other than /" 2
+    case "$base/" in *"/../"*|*"/./"*|*"//"*) die "runtime directory must be normalised (no '..', '.' or '//')" 2 ;; esac
+    [[ "$base" != "${HOME:-/nonexistent-home}" ]] || die "refusing to use the home directory as the runtime directory" 2
+    if [[ -e "$base" || -L "$base" ]]; then
+        [[ ! -L "$base" && -d "$base" && -O "$base" ]] || die "runtime directory is a symlink or not a directory you own: $base" 2
+        if ((override)) && ! marker_ok "$base/.foxden-wallpaper-runtime" "$runtime_magic"; then
+            entries="$(find "$base" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null || true)"
+            [[ -z "$entries" ]] || die "refusing a non-empty runtime directory that this script did not create: $base" 2
+        fi
+    else
+        parent="$(dirname -- "$base")"
+        [[ -d "$parent" && -O "$parent" ]] || die "parent of the runtime directory must be an existing directory you own" 2
+    fi
+    if ((override)); then
+        [[ "$(readlink -f -- "$base")" == "$base" ]] || die "runtime directory must not contain symlinks: $base" 2
+    fi
+}
+
 init_runtime() { # sets runtime_root = <base>/<session>; creates it when $1 = create
+    local override=0
     check_session
-    runtime_base="${FOX_DEN_WALLPAPER_RUNTIME_DIR:-$XDG_RUNTIME_DIR/foxden-wallpaper}"
-    [[ "$runtime_base" == /* ]] || die "runtime directory must be absolute" 2
+    if [[ -n "${FOX_DEN_WALLPAPER_RUNTIME_DIR:-}" ]]; then
+        runtime_base="${FOX_DEN_WALLPAPER_RUNTIME_DIR%/}"; override=1
+    else
+        runtime_base="$XDG_RUNTIME_DIR/foxden-wallpaper"
+    fi
+    validate_runtime_base "$runtime_base" "$override"
     runtime_root="$runtime_base/$sid"
     if [[ "${1:-}" == create ]]; then
-        [[ ! -L "$runtime_base" && ! -L "$runtime_root" ]] || die "refusing a symlinked runtime directory" 2
+        [[ ! -L "$runtime_root" ]] || die "refusing a symlinked session directory" 2
         mkdir -p -- "$runtime_root/players"
         chmod 0700 -- "$runtime_base" "$runtime_root" "$runtime_root/players"
+        [[ -e "$runtime_base/.foxden-wallpaper-runtime" ]] || printf '%s\n' "$runtime_magic" >"$runtime_base/.foxden-wallpaper-runtime"
+        printf '%s %s\n' "$session_magic" "$sid" >"$runtime_root/.foxden-session"
     fi
 }
 
@@ -265,7 +361,7 @@ try_detect() { # returns 1 when nothing usable was found (caller may retry)
     else
         command -v hyprctl >/dev/null 2>&1 || die "hyprctl not found" 2
         command -v jq >/dev/null 2>&1 || die "jq not found (needed for monitor detection)" 2
-        raw="$(timeout 5 hyprctl -j monitors 2>/dev/null | jq -r '.[] | select((.disabled // false) | not) | .name' 2>/dev/null)" || raw=""
+        raw="$(nolock timeout 5 hyprctl -j monitors 2>/dev/null | jq -r '.[] | select((.disabled // false) | not) | .name' 2>/dev/null)" || raw=""
     fi
     while IFS= read -r name; do
         [[ -n "$name" ]] || continue
@@ -280,12 +376,12 @@ try_detect() { # returns 1 when nothing usable was found (caller may retry)
 
 compositor_ok() {
     command -v hyprctl >/dev/null 2>&1 || return 0   # cannot check; do not guess
-    timeout 3 hyprctl -j monitors >/dev/null 2>&1
+    nolock timeout 3 hyprctl -j monitors >/dev/null 2>&1
 }
 
 # ---- identity checks used by `stop` ------------------------------------------------
 verify_supervisor() { # pid start -> 0 only for this session's real supervisor
-    local pid="$1" start="$2" arg cwd resolved_arg e script_ok=0 env_ok=0
+    local pid="$1" start="$2" arg cwd resolved_arg script_ok=0 env_ok=0
     proc_alive "$pid" "$start" || return 1
     while IFS= read -r -d '' arg; do
         [[ "$(basename -- "$arg")" == "$self_name.sh" ]] || continue
@@ -296,9 +392,7 @@ verify_supervisor() { # pid start -> 0 only for this session's real supervisor
         resolved_arg="$(readlink -f -- "$arg" 2>/dev/null || true)"
         [[ "$resolved_arg" == "$self" ]] && script_ok=1
     done < <(cat -- "/proc/$pid/cmdline" 2>/dev/null || true)
-    while IFS= read -r -d '' e; do
-        [[ "$e" == "HYPRLAND_INSTANCE_SIGNATURE=$sid" ]] && env_ok=1
-    done < <(cat -- "/proc/$pid/environ" 2>/dev/null || true)
+    [[ "$(env_signature "$pid" 2>/dev/null || true)" == "$sid" ]] && env_ok=1
     ((script_ok && env_ok)) && proc_alive "$pid" "$start"
 }
 
@@ -354,18 +448,27 @@ esac
 validate_override
 init_runtime create
 
-# Tidy runtime directories left by other (finished) sessions. A session whose lock
-# is still held is never touched.
+# Tidy runtime directories left by other (finished) sessions. Only directories this
+# script positively created are touched: the base must carry the runtime marker, and a
+# session directory must be a real directory you own with a matching session marker, a
+# regular lock file that nobody holds and that is not brand new. Only the files this
+# script creates are removed; there is never a recursive delete.
 tidy_other_sessions() {
-    local dir name fd
+    local dir name fd age
+    marker_ok "$runtime_base/.foxden-wallpaper-runtime" "$runtime_magic" || return 0
     for dir in "$runtime_base"/*/; do
         dir="${dir%/}"; name="${dir##*/}"
-        [[ "$name" != "$sid" && -d "$dir" && ! -L "$dir" && -f "$dir/lock" ]] || continue
+        [[ "$name" != "$sid" && -d "$dir" && ! -L "$dir" && -O "$dir" ]] || continue
         [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || continue
-        exec {fd}>"$dir/lock"
+        marker_ok "$dir/.foxden-session" "$session_magic $name" || continue
+        [[ -f "$dir/lock" && ! -L "$dir/lock" && -O "$dir/lock" ]] || continue
+        age=$(( $(date +%s) - $(stat -c %Y -- "$dir/lock" 2>/dev/null || echo 0) ))
+        ((age >= 10)) || continue   # a session that is still starting up
+        exec {fd}>>"$dir/lock"
         if flock -n "$fd"; then
-            # Only files this script creates; never a recursive delete.
-            rm -f -- "$dir"/pid "$dir"/static.state "$dir"/wallpaper.log "$dir"/hyprpaper.conf "$dir"/players/* "$dir"/lock
+            rm -f -- "$dir"/pid "$dir"/static.state "$dir"/wallpaper.log "$dir"/hyprpaper.conf \
+                     "$dir"/.foxden-session "$dir"/lock
+            [[ -L "$dir/players" ]] || rm -f -- "$dir"/players/*
             rmdir -- "$dir"/players "$dir" 2>/dev/null || true
         fi
         exec {fd}>&-
@@ -389,17 +492,25 @@ if ! flock -n "$lockfd"; then
 fi
 write_record "$runtime_root/pid" "$$" || die "cannot record supervisor identity" 1
 
-children=(); child_out=()
+children=(); child_out=(); child_state=(); worker_restarts=()
 cleanup() {
-    local child f
+    local i f
     trap - EXIT
-    for child in "${children[@]}"; do kill -TERM "$child" 2>/dev/null || true; done
-    for child in "${children[@]}"; do wait "$child" 2>/dev/null || true; done
+    # Only workers still marked running, with a real pid: a finished worker's pid has
+    # been reaped and may belong to someone else, and pid 0 would mean our own group.
+    for i in "${!children[@]}"; do
+        if [[ "${child_state[i]:-}" == run && "${children[i]}" =~ ^[1-9][0-9]*$ ]]; then
+            kill -TERM "${children[i]}" 2>/dev/null || true
+        fi
+    done
+    for i in "${!children[@]}"; do
+        if [[ "${child_state[i]:-}" == run && "${children[i]}" =~ ^[1-9][0-9]*$ ]]; then
+            wait "${children[i]}" 2>/dev/null || true
+        fi
+    done
     # Backstop: players recorded for this session that a worker could not stop.
     for f in "$runtime_root"/players/*; do
-        [[ -f "$f" ]] || continue
-        if read_record "$f"; then terminate_owned "$rec_pid" "$rec_start"; fi
-        rm -f -- "$f"
+        if [[ -f "$f" ]]; then terminate_recorded_player "$f"; fi
     done
     rm -f -- "$runtime_root/pid"
 }
@@ -408,30 +519,10 @@ trap 'exit 0' TERM INT
 
 # Players recorded by a previous instance of this session that outlived both its
 # supervisor and its worker. Identity (pid + start time + program name) is verified.
-# Sanity check on top of the exact pid + start-time match: the program is mpvpaper
-# (its comm, or one of its first two arguments for a wrapper/script launch).
-is_mpvpaper() {
-    local comm arg n=0
-    comm="$(cat -- "/proc/$1/comm" 2>/dev/null || true)"
-    [[ "$comm" == mpvpaper ]] && return 0
-    while IFS= read -r -d '' arg; do
-        [[ "$(basename -- "$arg")" == mpvpaper ]] && return 0
-        ((++n < 2)) || break
-    done < <(cat -- "/proc/$1/cmdline" 2>/dev/null || true)
-    return 1
-}
-
 reap_stale_players() {
     local f
     for f in "$runtime_root"/players/*; do
-        [[ -f "$f" ]] || continue
-        if read_record "$f" && proc_alive "$rec_pid" "$rec_start"; then
-            if is_mpvpaper "$rec_pid"; then
-                log "stopping leftover mpvpaper pid $rec_pid from a previous instance"
-                terminate_owned "$rec_pid" "$rec_start"
-            fi
-        fi
-        rm -f -- "$f"
+        if [[ -f "$f" ]]; then terminate_recorded_player "$f"; fi
     done
 }
 reap_stale_players
@@ -439,6 +530,25 @@ reap_stale_players
 # ---- step 1: static fallback (before monitor detection) -----------------------------
 static_state="not-started"
 set_static_state() { static_state="$1"; printf '%s\n' "$1" >"$runtime_root/static.state"; }
+
+# Classify every hyprpaper of this user by the Hyprland session in its environment.
+hyprpaper_ours=0; hyprpaper_other=0; hyprpaper_unknown=0
+scan_hyprpaper() {
+    local pid sig rc
+    hyprpaper_ours=0; hyprpaper_other=0; hyprpaper_unknown=0
+    while IFS= read -r pid; do
+        [[ "$pid" =~ ^[0-9]+$ ]] || continue
+        proc_alive "$pid" || continue
+        rc=0; sig="$(env_signature "$pid" 2>/dev/null)" || rc=$?
+        if ((rc != 0)); then
+            hyprpaper_unknown=$((hyprpaper_unknown + 1))      # environment unreadable or unset
+        elif [[ "$sig" == "$sid" ]]; then
+            hyprpaper_ours=$((hyprpaper_ours + 1))
+        else
+            hyprpaper_other=$((hyprpaper_other + 1))
+        fi
+    done < <(pgrep -u "$(id -u)" -x hyprpaper 2>/dev/null || true)
+}
 
 start_static() {
     local cfg i
@@ -452,24 +562,32 @@ start_static() {
         set_static_state "rejected-unsafe-path"; return 0
     fi
     command -v hyprpaper >/dev/null 2>&1 || { log "hyprpaper not installed; no static fallback"; set_static_state "hyprpaper-missing"; return 0; }
-    if pgrep -u "$(id -u)" -x hyprpaper >/dev/null 2>&1; then
-        log "a hyprpaper process already exists; leaving it untouched. It was not started by this supervisor and what it displays is not verified"
-        set_static_state "existing-process-unverified"; return 0
+    scan_hyprpaper
+    if ((hyprpaper_ours > 0)); then
+        log "a hyprpaper belonging to this session already exists; leaving it untouched. It was not started by this supervisor and what it displays is not verified"
+        set_static_state "existing-session-process-unverified"; return 0
     fi
+    if ((hyprpaper_unknown > 0)); then
+        log "a hyprpaper exists but its session cannot be determined; not starting another and not claiming a static fallback"
+        set_static_state "existing-process-session-unknown"; return 0
+    fi
+    # Hyprpaper processes of other sessions (hyprpaper_other) are unrelated and are left alone.
     cfg="$runtime_root/hyprpaper.conf"
     printf 'splash = false\n\nwallpaper {\n\tmonitor =\n\tpath = %s\n\tfit_mode = cover\n}\n' "$static_image" >"$cfg"
     # Detached on purpose: it must outlive a stopped or failing video player.
     setsid -f hyprpaper --config "$cfg" {lockfd}>&- >/dev/null 2>&1 </dev/null || true
     for i in 1 2 3 4 5 6 7 8 9 10; do
-        pgrep -u "$(id -u)" -x hyprpaper >/dev/null 2>&1 && break
+        scan_hyprpaper
+        ((hyprpaper_ours > 0)) && break
         sleep 0.2
     done
     sleep "$static_settle"   # hyprpaper exits quickly when it cannot load its config
-    if pgrep -u "$(id -u)" -x hyprpaper >/dev/null 2>&1; then
-        log "hyprpaper started and still running after ${static_settle}s; its display of $static_image is not verified"
+    scan_hyprpaper
+    if ((hyprpaper_ours > 0)); then
+        log "hyprpaper started for this session and still running after ${static_settle}s; its display of $static_image is not verified"
         set_static_state "started-unverified"
     else
-        log "hyprpaper did not stay running; there is no static fallback"
+        log "hyprpaper did not stay running for this session; there is no static fallback"
         set_static_state "failed"
     fi
 }
@@ -497,34 +615,50 @@ command -v mpvpaper >/dev/null 2>&1 || { log "mpvpaper not installed; static wal
 # ---- step 3: one self-terminating worker per output ----------------------------------
 sup_pid=$$
 sup_start="$(proc_start "$$")"
+worker_gave_up=10   # worker exit status meaning "player restart limit reached" (not a crash)
 
 worker() { # runs in a background subshell; keeps the session lock descriptor open
     local out="$1" failures=0 delay="$retry_delay" player=0 pstart="" sleeper=0 began runtime
     local record="$runtime_root/players/$out"
-    # shellcheck disable=SC2329  # invoked through the trap below
+    # shellcheck disable=SC2329  # invoked through the trap and the helpers below
     stop_worker() {
-        ((sleeper)) && kill -TERM "$sleeper" 2>/dev/null || true
-        ((player)) && terminate_owned "$player" "$pstart"
+        if ((sleeper)); then kill -TERM "$sleeper" 2>/dev/null || true; fi
+        if ((player)); then terminate_owned "$player" "$pstart"; fi
         rm -f -- "$record"
         exit 0
     }
+    # Ownership is re-verified before every launch and at every polling step.
+    owner_check() {
+        if ! proc_alive "$sup_pid" "$sup_start"; then
+            log "supervisor $sup_pid is gone; stopping worker for $out"
+            stop_worker
+        fi
+    }
+    # Sleep for $1 seconds in steps of at most the watch interval, checking
+    # ownership before each step. The sleep child never holds the session lock.
+    nap() {
+        local remaining="$1" step
+        while awk -v r="$remaining" 'BEGIN { exit !(r > 0) }'; do
+            owner_check
+            step="$(awk -v r="$remaining" -v w="$watch_interval" 'BEGIN { print (r < w ? r : w) }')"
+            sleep "$step" {lockfd}>&- &
+            sleeper=$!
+            wait "$sleeper" 2>/dev/null || true
+            sleeper=0
+            remaining="$(awk -v r="$remaining" -v s="$step" 'BEGIN { print r - s }')"
+        done
+    }
     trap stop_worker TERM INT
     while :; do
+        owner_check
         began=$SECONDS
         # The player must not inherit the lock: the worker alone holds it.
         mpvpaper --auto-stop --auto-mode FULL -o "$mpv_options" -- "$out" "$video" {lockfd}>&- </dev/null &
         player=$!
         pstart="$(proc_start "$player" || true)"
-        [[ -n "$pstart" ]] && printf '%s %s\n' "$player" "$pstart" >"$record"
+        if [[ -n "$pstart" ]]; then printf '%s %s\n' "$player" "$pstart" >"$record"; fi
         while proc_alive "$player" "$pstart"; do
-            if ! proc_alive "$sup_pid" "$sup_start"; then
-                log "supervisor $sup_pid is gone; stopping mpvpaper on $out"
-                stop_worker
-            fi
-            sleep "$watch_interval" &
-            sleeper=$!
-            wait "$sleeper" 2>/dev/null || true
-            sleeper=0
+            nap "$watch_interval"
         done
         wait "$player" 2>/dev/null || true
         player=0; rm -f -- "$record"
@@ -535,48 +669,57 @@ worker() { # runs in a background subshell; keeps the session lock descriptor op
         failures=$((failures + 1))
         if ((failures >= max_failures)); then
             log "mpvpaper on $out failed $failures times in a row; giving up (static wallpaper remains)"
-            exit 1
+            exit "$worker_gave_up"
         fi
         log "mpvpaper on $out exited after ${runtime}s (failure $failures/$max_failures); restarting in ${delay}s"
-        sleep "$delay" &
-        sleeper=$!
-        wait "$sleeper" 2>/dev/null || true
-        sleeper=0
-        delay=$((delay * 2)); ((delay <= retry_cap)) || delay="$retry_cap"
+        nap "$delay"
+        delay=$((delay * 2)); if ((delay > retry_cap)); then delay="$retry_cap"; fi
     done
 }
 
+# child_state (run | finished) and worker_restarts (per output, independent of the player
+# restart counters) run parallel to children.
+spawn_worker() { # index
+    worker "${child_out[$1]}" &
+    children[$1]=$!
+}
 for out in "${outputs[@]}"; do
-    worker "$out" &
-    children+=("$!")
-    child_out+=("$out")
+    child_out+=("$out"); children+=(0); child_state+=(run); worker_restarts+=(0)
+    spawn_worker "$((${#children[@]} - 1))"
     log "supervising mpvpaper on $out with $video"
 done
 
 # ---- step 4: watch workers and compositor ------------------------------------------------
 failed=0
 bad=0
-live=("${children[@]}")
-while ((${#live[@]})); do
-    still=()
-    for i in "${!live[@]}"; do
-        child="${live[i]}"
+while :; do
+    running=0
+    for i in "${!children[@]}"; do
+        [[ "${child_state[i]}" == run ]] || continue
+        child="${children[i]}"
         if proc_alive "$child"; then
-            still+=("$child")
+            running=$((running + 1)); continue
+        fi
+        rc=0; wait "$child" 2>/dev/null || rc=$?
+        if ((rc == worker_gave_up)); then
+            log "worker for ${child_out[i]} gave up after repeated player failures; static wallpaper remains"
+            child_state[i]=finished; failed=1; continue
+        fi
+        # Unexpected worker exit: stop whatever player it left (by verified identity),
+        # then replace the worker, a bounded number of times per output.
+        log "worker for ${child_out[i]} exited unexpectedly (status $rc)"
+        if [[ -f "$runtime_root/players/${child_out[i]}" ]]; then terminate_recorded_player "$runtime_root/players/${child_out[i]}"; fi
+        if ((worker_restarts[i] < max_worker_restarts)); then
+            worker_restarts[i]=$((worker_restarts[i] + 1))
+            log "restarting the worker for ${child_out[i]} (${worker_restarts[i]}/$max_worker_restarts)"
+            spawn_worker "$i"
+            running=$((running + 1))
         else
-            rc=0; wait "$child" 2>/dev/null || rc=$?
-            ((rc == 0)) || failed=1
-            # A worker that died abnormally may have left its player behind.
-            for j in "${!children[@]}"; do
-                if [[ "${children[j]}" == "$child" && -f "$runtime_root/players/${child_out[j]}" ]]; then
-                    if read_record "$runtime_root/players/${child_out[j]}"; then terminate_owned "$rec_pid" "$rec_start"; fi
-                    rm -f -- "$runtime_root/players/${child_out[j]}"
-                fi
-            done
+            log "worker for ${child_out[i]} exceeded $max_worker_restarts restarts; leaving that output on the static wallpaper"
+            child_state[i]=finished; failed=1
         fi
     done
-    live=("${still[@]}")
-    ((${#live[@]})) || break
+    ((running > 0)) || break
     if compositor_ok; then
         bad=0
     else
@@ -586,7 +729,7 @@ while ((${#live[@]})); do
             exit 0
         fi
     fi
-    sleep "$watch_interval" &
+    sleep "$watch_interval" {lockfd}>&- &
     wait $! 2>/dev/null || true
 done
-((failed == 0)) || exit 1
+if ((failed != 0)); then exit 1; fi

@@ -29,14 +29,19 @@ fi
 cat "$FAKE_STATE/monitors.json"
 ''',
     "pgrep": '''#!/usr/bin/env bash
-[[ -e "$FAKE_STATE/hyprpaper.up" ]]
+found=1
+while read -r p; do
+    if [[ -d "/proc/$p" ]]; then echo "$p"; found=0; fi
+done < "$FAKE_STATE/hyprpaper.pids" 2>/dev/null
+exit $found
 ''',
     "hyprpaper": '''#!/usr/bin/env bash
-echo "hyprpaper-start $*" >> "$FAKE_STATE/events"
+[[ "$2" == /dev/null ]] || echo "hyprpaper-start $*" >> "$FAKE_STATE/events"
 echo $$ >> "$FAKE_STATE/pids"
+echo $$ >> "$FAKE_STATE/hyprpaper.pids"
 touch "$FAKE_STATE/hyprpaper.up"
 cp "$2" "$FAKE_STATE/hyprpaper.conf" 2>/dev/null
-trap 'rm -f "$FAKE_STATE/hyprpaper.up"; exit 0' TERM
+trap 'sed -i "/^$$\\$/d" "$FAKE_STATE/hyprpaper.pids"; rm -f "$FAKE_STATE/hyprpaper.up"; exit 0' TERM
 sleep 300 & wait $!
 ''',
     "mpvpaper": '''#!/usr/bin/env bash
@@ -120,6 +125,36 @@ class WallpaperLifecycleTests(unittest.TestCase):
 
     def basic(self):
         self.asset("foxden_max_animation_wallpaper", "foxden_static_wallpaper")
+
+    def spawn_hyprpaper(self, sig="test"):
+        """A fake hyprpaper that already exists, belonging to session `sig` (None: no session variable)."""
+        env = self.env()
+        if sig is None:
+            env.pop("HYPRLAND_INSTANCE_SIGNATURE")
+        else:
+            env["HYPRLAND_INSTANCE_SIGNATURE"] = sig
+        proc = subprocess.Popen([str(self.bin / "hyprpaper"), "--config", "/dev/null"], env=env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.procs.append(proc)
+        self.assertTrue(self.wait_for(lambda: str(proc.pid) in (self.state / "hyprpaper.pids").read_text().split()
+                                      if (self.state / "hyprpaper.pids").exists() else False))
+        return proc
+
+    def worker_pids(self, supervisor):
+        return [c for c in self.children_of(supervisor)
+                if (Path(f"/proc/{c}/comm").read_text().strip() == "bash")]
+
+    def lock_holders(self, root):
+        holders = []
+        for entry in Path("/proc").iterdir():
+            if entry.name.isdigit():
+                try:
+                    for fd in (entry / "fd").iterdir():
+                        if os.readlink(fd) == str(root / "lock"):
+                            holders.append((int(entry.name), (entry / "comm").read_text().strip()))
+                except OSError:
+                    pass
+        return holders
 
     def rt(self, sig="test"):
         return self.run_dir / "foxden-wallpaper" / sig
@@ -209,7 +244,7 @@ class WallpaperLifecycleTests(unittest.TestCase):
 
     def test_existing_hyprpaper_is_left_untouched(self):
         self.asset("foxden_max_animation_wallpaper", "foxden_static_wallpaper")
-        (self.state / "hyprpaper.up").touch()
+        self.spawn_hyprpaper("test")
         p = self.start()
         self.assertTrue(self.wait_for(lambda: self.count("mpvpaper-start") == 1))
         self.assertEqual(self.count("hyprpaper-start"), 0)
@@ -347,7 +382,7 @@ class WallpaperLifecycleTests(unittest.TestCase):
         self.basic()
         first = self.start()
         self.assertTrue(self.wait_for(lambda: self.count("mpvpaper-start") == 1))
-        workers = self.children_of(first.pid)
+        workers = self.worker_pids(first.pid)
         player = int((self.rt() / "players" / "eDP-1").read_text().split()[0])
         self.assertTrue(self.alive(player))
         os.kill(first.pid, signal.SIGKILL)
@@ -365,10 +400,10 @@ class WallpaperLifecycleTests(unittest.TestCase):
 
     def test_worker_sigkill_leaves_no_orphan_player(self):
         self.basic()
-        p = self.start()
+        p = self.start(FOX_DEN_WALLPAPER_MAX_WORKER_RESTARTS="0")
         self.assertTrue(self.wait_for(lambda: self.count("mpvpaper-start") == 1))
         player = int((self.rt() / "players" / "eDP-1").read_text().split()[0])
-        for w in self.children_of(p.pid):
+        for w in self.worker_pids(p.pid):
             os.kill(w, signal.SIGKILL)
         self.assertTrue(self.wait_for(lambda: not self.alive(player), 10), "supervisor left the player running")
         self.assertEqual(p.wait(timeout=10), 1)
@@ -445,10 +480,11 @@ class WallpaperLifecycleTests(unittest.TestCase):
         self.assertTrue(self.wait_for(lambda: self.count("mpvpaper-start") == 1, 10))
         self.assertEqual((self.rt() / "static.state").read_text().strip(), "failed")
         self.terminate(p)
-        (self.state / "hyprpaper.up").touch()
+        (self.bin / "hyprpaper").write_text(FAKES["hyprpaper"])
+        self.spawn_hyprpaper("test")
         p = self.start()
         self.assertTrue(self.wait_for(lambda: self.count("mpvpaper-start") == 2, 10))
-        self.assertEqual((self.rt() / "static.state").read_text().strip(), "existing-process-unverified")
+        self.assertEqual((self.rt() / "static.state").read_text().strip(), "existing-session-process-unverified")
         self.terminate(p)
 
     def test_hanging_resolver_is_bounded_and_not_retried_per_asset(self):
@@ -588,12 +624,18 @@ class WallpaperLifecycleTests(unittest.TestCase):
 
     def test_stale_session_directories_are_tidied_but_held_ones_kept(self):
         self.basic()
-        stale = self.run_dir / "foxden-wallpaper" / "dead-session"
+        base = self.run_dir / "foxden-wallpaper"
+        stale = base / "dead-session"
         (stale / "players").mkdir(parents=True)
         (stale / "lock").write_text("")
         (stale / "pid").write_text("1 1\n")
+        (stale / ".foxden-session").write_text("foxden-wallpaper-session-v1 dead-session\n")
+        (base / ".foxden-wallpaper-runtime").write_text("foxden-wallpaper-runtime-v1\n")
+        os.utime(stale / "lock", (1, 1))
         held = self.run_dir / "foxden-wallpaper" / "held-session"
         held.mkdir(parents=True)
+        (held / ".foxden-session").write_text("foxden-wallpaper-session-v1 held-session\n")
+        os.utime(held / "lock", (1, 1)) if (held / "lock").exists() else None
         holder = subprocess.Popen(["flock", "-n", str(held / "lock"), "sleep", "30"])
         self.procs.append(holder)
         time.sleep(0.3)
@@ -602,6 +644,284 @@ class WallpaperLifecycleTests(unittest.TestCase):
         self.assertFalse(stale.exists(), "a finished session's files were left behind")
         self.assertTrue(held.exists(), "a session that still holds its lock was touched")
         self.terminate(p)
+
+    # ---- final corrections A-E ------------------------------------------------------------
+    def kill_supervisor_and_replace(self, **extra):
+        """SIGKILL the running supervisor, immediately start a replacement, return (replacement, seconds)."""
+        first = self.procs[-1]
+        first.kill()
+        first.wait()
+        began = time.time()
+        second = self.start(**extra)
+        return second, began
+
+    def assert_orphan_gone_and_replaced(self, workers, second, began, window):
+        self.assertTrue(self.wait_for(lambda: not any(self.alive(w) for w in workers), window),
+                        "orphan worker outlived the acquisition window")
+        self.assertTrue(self.wait_for(lambda: second.poll() is None and (self.rt() / "pid").exists()
+                                      and (self.rt() / "pid").read_text().split()[0] == str(second.pid), window),
+                        "replacement supervisor did not take over")
+        self.assertLess(time.time() - began, window)
+
+    def test_orphan_in_short_retry_delay_stops_and_is_replaced(self):
+        self.basic()
+        first = self.start(FAKE_MPV_MODE="fail", FOX_DEN_WALLPAPER_RETRY_DELAY="1", FOX_DEN_WALLPAPER_RETRY_CAP="1")
+        self.assertTrue(self.wait_for(lambda: self.count("mpvpaper-start") >= 1))
+        workers = self.worker_pids(first.pid)
+        second, began = self.kill_supervisor_and_replace(FAKE_MPV_MODE="sleep")
+        self.assert_orphan_gone_and_replaced(workers, second, began, 8)
+        self.terminate(second)
+
+    def test_orphan_in_maximum_retry_delay_stops_within_the_polling_bound(self):
+        self.basic()
+        first = self.start(FAKE_MPV_MODE="fail", FOX_DEN_WALLPAPER_RETRY_DELAY="30", FOX_DEN_WALLPAPER_RETRY_CAP="30")
+        self.assertTrue(self.wait_for(lambda: self.count("mpvpaper-start") == 1))
+        time.sleep(0.4)   # the worker is now inside its 30 s delay
+        workers = self.worker_pids(first.pid)
+        starts_before = self.count("mpvpaper-start")
+        second, began = self.kill_supervisor_and_replace(FAKE_MPV_MODE="sleep")
+        self.assert_orphan_gone_and_replaced(workers, second, began, 8)
+        self.assertTrue(self.wait_for(lambda: self.count("mpvpaper-start") == starts_before + 1, 8), self.events())
+        time.sleep(0.5)
+        self.assertEqual(self.count("mpvpaper-start"), starts_before + 1,
+                         "the orphan launched a player after its supervisor died")
+        self.terminate(second)
+
+    def test_orphan_with_immediately_failing_players_cannot_bypass_ownership(self):
+        self.basic()
+        first = self.start(FAKE_MPV_MODE="fail", FOX_DEN_WALLPAPER_RETRY_DELAY="0", FOX_DEN_WALLPAPER_RETRY_CAP="0",
+                           FOX_DEN_WALLPAPER_MAX_FAILURES="100000")
+        self.assertTrue(self.wait_for(lambda: self.count("mpvpaper-start") >= 3))
+        workers = self.worker_pids(first.pid)
+        first.kill()
+        first.wait()
+        self.assertTrue(self.wait_for(lambda: not any(self.alive(w) for w in workers), 5),
+                        "an orphan with instantly failing players never checked its supervisor")
+        settled = self.count("mpvpaper-start")
+        time.sleep(0.5)
+        self.assertEqual(self.count("mpvpaper-start"), settled, "an orphan kept launching players")
+
+    def test_sleeps_never_hold_the_session_lock(self):
+        self.basic()
+        p = self.start(FAKE_MPV_MODE="fail", FOX_DEN_WALLPAPER_RETRY_DELAY="30", FOX_DEN_WALLPAPER_RETRY_CAP="30")
+        self.assertTrue(self.wait_for(lambda: self.count("mpvpaper-start") == 1))
+        time.sleep(0.4)
+        for _ in range(8):
+            names = {c for _, c in self.lock_holders(self.rt())}
+            self.assertFalse(names & {"sleep", "awk", "timeout", "hyprctl", "jq"}, names)
+            time.sleep(0.1)
+        self.terminate(p)
+        # and while a long-lived player is polled
+        self.basic()
+        p = self.start()
+        self.assertTrue(self.wait_for(lambda: self.count("mpvpaper-start") >= 1))
+        for _ in range(8):
+            names = {c for _, c in self.lock_holders(self.rt())}
+            self.assertFalse(names & {"sleep", "awk", "timeout", "hyprctl", "jq", "mpvpaper"}, names)
+            time.sleep(0.1)
+        players = [int(x) for x in (self.state / "pids").read_text().split()]
+        self.assertFalse(any(pid in {h for h, _ in self.lock_holders(self.rt())} for pid in players))
+        self.terminate(p)
+
+    def test_worker_crash_is_recovered_a_bounded_number_of_times(self):
+        self.basic()
+        p = self.start(FOX_DEN_WALLPAPER_MAX_WORKER_RESTARTS="2")
+        self.assertTrue(self.wait_for(lambda: self.count("mpvpaper-start") == 1))
+        for round_ in (1, 2):
+            for w in self.worker_pids(p.pid):
+                os.kill(w, signal.SIGKILL)
+            self.assertTrue(self.wait_for(lambda: self.count("mpvpaper-start") == round_ + 1, 10), self.events())
+            self.assertEqual(self.count("mpvpaper-term"), round_, "previous player not cleaned before replacement")
+            live = self.count("mpvpaper-start") - self.count("mpvpaper-term")
+            self.assertEqual(live, 1, "duplicate players after worker recovery")
+        log = (self.rt() / "wallpaper.log").read_text()
+        self.assertIn("exited unexpectedly", log)
+        self.assertIn("restarting the worker for eDP-1 (2/2)", log)
+        for w in self.worker_pids(p.pid):          # third crash: recovery is exhausted
+            os.kill(w, signal.SIGKILL)
+        self.assertEqual(p.wait(timeout=10), 1)
+        self.assertEqual(self.count("mpvpaper-start"), 3)
+        self.assertEqual(self.count("mpvpaper-term"), 3, "an owned player outlived the exhausted worker")
+        self.assertTrue((self.state / "hyprpaper.up").exists(), "static fallback must remain")
+
+    def test_player_failures_and_worker_restarts_are_counted_separately(self):
+        self.basic()
+        p = self.start(FAKE_MPV_MODE="fail", FOX_DEN_WALLPAPER_MAX_FAILURES="3", FOX_DEN_WALLPAPER_MAX_WORKER_RESTARTS="3")
+        self.assertEqual(p.wait(timeout=15), 1)
+        self.assertEqual(self.count("mpvpaper-start"), 3, "a worker that gave up must not be restarted")
+        self.assertIn("gave up", (self.rt() / "wallpaper.log").read_text())
+
+    def decoy_mpvpaper(self, sig):
+        """A process that looks like mpvpaper (script named mpvpaper) belonging to session `sig`."""
+        script = self.tmp / "decoys" / "mpvpaper"
+        script.parent.mkdir(exist_ok=True)
+        script.write_text("#!/usr/bin/env bash\ntrap 'exit 0' TERM\nsleep 300 & wait $!\n")
+        script.chmod(0o755)
+        env = self.env(HYPRLAND_INSTANCE_SIGNATURE=sig)
+        proc = subprocess.Popen([str(script)], env=env, start_new_session=True)
+        self.procs.append(proc)
+        self.groups = getattr(self, "groups", []) + [proc.pid]
+        time.sleep(0.3)
+        return proc
+
+    @staticmethod
+    def start_ticks(pid):
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+
+    def test_planted_records_never_terminate_unrelated_processes(self):
+        self.basic()
+        unrelated = subprocess.Popen(["sleep", "120"])
+        other_session = self.decoy_mpvpaper("another-session")
+        self.procs.append(unrelated)
+        p = self.start()
+        self.assertTrue(self.wait_for(lambda: self.count("mpvpaper-start") == 1))
+        players = self.rt() / "players"
+        (players / "planted-unrelated").write_text(f"{unrelated.pid} {self.start_ticks(unrelated.pid)}\n")
+        (players / "planted-other-session").write_text(f"{other_session.pid} {self.start_ticks(other_session.pid)}\n")
+        (players / "planted-stale").write_text(f"{unrelated.pid} 1\n")
+        (players / "planted-garbage").write_text("not a record\n")
+        # shutdown path
+        self.terminate(p)
+        self.assertIsNone(unrelated.poll(), "shutdown killed an unrelated process")
+        self.assertIsNone(other_session.poll(), "shutdown killed another session's mpvpaper")
+        # next-start path
+        players.mkdir(parents=True, exist_ok=True)
+        (players / "planted-unrelated").write_text(f"{unrelated.pid} {self.start_ticks(unrelated.pid)}\n")
+        (players / "planted-other-session").write_text(f"{other_session.pid} {self.start_ticks(other_session.pid)}\n")
+        p = self.start()
+        self.assertTrue(self.wait_for(lambda: self.count("mpvpaper-start") == 2))
+        self.assertIsNone(unrelated.poll(), "startup reaping killed an unrelated process")
+        self.assertIsNone(other_session.poll(), "startup reaping killed another session's mpvpaper")
+        self.assertFalse((players / "planted-unrelated").exists(), "a refused record should be dropped")
+        # abnormal-worker path: record planted under the live output's name
+        for w in self.worker_pids(p.pid):
+            os.kill(w, signal.SIGKILL)
+        time.sleep(0.01)
+        (players / "eDP-1").write_text(f"{unrelated.pid} {self.start_ticks(unrelated.pid)}\n")
+        self.assertTrue(self.wait_for(lambda: self.count("mpvpaper-start") == 3, 10), self.events())
+        self.assertIsNone(unrelated.poll(), "worker recovery killed an unrelated process")
+        self.terminate(p)
+
+    # ---- D: runtime directory safety ------------------------------------------------------
+    def start_with_base(self, base, expect_ok):
+        result = subprocess.run([str(SCRIPT)], env=self.env(FOX_DEN_WALLPAPER_RUNTIME_DIR=str(base)),
+                                capture_output=True, text=True, timeout=20) if not expect_ok else None
+        return result
+
+    def test_unsafe_runtime_overrides_are_refused_and_nothing_is_touched(self):
+        self.basic()
+        victim = self.tmp / "unrelated"
+        (victim / "work").mkdir(parents=True)
+        (victim / "work" / "lock").write_text("mine")
+        (victim / "work" / "pid").write_text("keep")
+        (victim / ".foxden-session").write_text("foxden-wallpaper-session-v1 work\n")   # looks marked, base is not
+        for bad in (victim, Path(os.environ["HOME"]), Path("/"), Path("relative/dir"),
+                    self.tmp / "a" / ".." / "b", self.tmp / "dot" / "." / "x"):
+            with self.subTest(base=str(bad)):
+                result = subprocess.run([str(SCRIPT)], env=self.env(FOX_DEN_WALLPAPER_RUNTIME_DIR=str(bad)),
+                                        capture_output=True, text=True, timeout=20)
+                self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual((victim / "work" / "lock").read_text(), "mine")
+        self.assertEqual((victim / "work" / "pid").read_text(), "keep")
+        self.assertEqual(self.events(), [])
+        # symlinked base and symlinked parent component
+        real = self.tmp / "real"
+        real.mkdir()
+        (self.tmp / "linkbase").symlink_to(real)
+        (self.tmp / "linkparent").symlink_to(real)
+        for bad in (self.tmp / "linkbase", self.tmp / "linkparent" / "sub"):
+            with self.subTest(base=str(bad)):
+                result = subprocess.run([str(SCRIPT)], env=self.env(FOX_DEN_WALLPAPER_RUNTIME_DIR=str(bad)),
+                                        capture_output=True, text=True, timeout=20)
+                self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(list(real.iterdir()), [])
+
+    def test_supported_runtime_overrides_get_markers_and_work(self):
+        self.basic()
+        for name, prepare in (("absent", None), ("empty", lambda d: d.mkdir())):
+            with self.subTest(base=name):
+                base = self.tmp / f"base-{name}"
+                if prepare:
+                    prepare(base)
+                p = self.start(FOX_DEN_WALLPAPER_RUNTIME_DIR=str(base))
+                self.assertTrue(self.wait_for(lambda: (base / "test" / "pid").exists()))
+                self.assertEqual((base / ".foxden-wallpaper-runtime").read_text().strip(), "foxden-wallpaper-runtime-v1")
+                self.assertEqual((base / "test" / ".foxden-session").read_text().strip(),
+                                 "foxden-wallpaper-session-v1 test")
+                self.terminate(p)
+                again = self.start(FOX_DEN_WALLPAPER_RUNTIME_DIR=str(base))   # a marked base is reusable
+                self.assertTrue(self.wait_for(lambda: (base / "test" / "pid").exists()
+                                              and (base / "test" / "pid").read_text().split()[0] == str(again.pid)))
+                self.terminate(again)
+
+    def test_tidy_only_removes_marked_session_directories_and_never_follows_symlinks(self):
+        self.basic()
+        base = self.run_dir / "foxden-wallpaper"
+        base.mkdir()
+        (base / ".foxden-wallpaper-runtime").write_text("foxden-wallpaper-runtime-v1\n")
+
+        def session(name, marker=True, old=True):
+            d = base / name
+            (d / "players").mkdir(parents=True)
+            (d / "lock").write_text("")
+            (d / "pid").write_text("1 1\n")
+            if marker:
+                (d / ".foxden-session").write_text(f"foxden-wallpaper-session-v1 {name}\n")
+            if old:
+                os.utime(d / "lock", (1, 1))
+            return d
+        marked_old = session("marked-old")
+        unmarked = session("unmarked", marker=False)
+        wrong_marker = session("wrong-name", marker=False)
+        (wrong_marker / ".foxden-session").write_text("foxden-wallpaper-session-v1 some-other-name\n")
+        fresh = session("marked-fresh", old=False)
+        target = self.tmp / "symlink-target"
+        target.mkdir()
+        (target / "lock").write_text("precious")
+        (target / "pid").write_text("precious")
+        (base / "linked").symlink_to(target)
+        p = self.start()
+        self.assertTrue(self.wait_for(lambda: self.count("mpvpaper-start") == 1))
+        self.assertFalse(marked_old.exists(), "a finished, marked session should be tidied")
+        for kept in (unmarked, wrong_marker, fresh):
+            self.assertTrue((kept / "lock").exists(), f"{kept.name} must be left alone")
+        self.assertEqual((target / "lock").read_text(), "precious")
+        self.assertEqual((target / "pid").read_text(), "precious")
+        self.terminate(p)
+
+    # ---- E: session-aware hyprpaper detection ------------------------------------------------
+    def test_hyprpaper_of_another_session_is_neither_adopted_nor_touched(self):
+        self.basic()
+        other = self.spawn_hyprpaper("other-session")
+        p = self.start()
+        self.assertTrue(self.wait_for(lambda: self.count("mpvpaper-start") == 1))
+        self.assertEqual(self.count("hyprpaper-start"), 1, "this session needs its own static fallback")
+        self.assertEqual((self.rt() / "static.state").read_text().strip(), "started-unverified")
+        self.assertIsNone(other.poll(), "another session's hyprpaper was touched")
+        self.terminate(p)
+        self.assertIsNone(other.poll())
+
+    def test_hyprpaper_with_unknown_session_is_reported_as_uncertain(self):
+        self.basic()
+        unknown = self.spawn_hyprpaper(None)
+        p = self.start()
+        self.assertTrue(self.wait_for(lambda: self.count("mpvpaper-start") == 1))
+        self.assertEqual(self.count("hyprpaper-start"), 0)
+        self.assertEqual((self.rt() / "static.state").read_text().strip(), "existing-process-session-unknown")
+        self.assertIn("existing-process-session-unknown", self.call("status").stdout)
+        self.assertIsNone(unknown.poll())
+        self.terminate(p)
+
+    def test_concurrent_sessions_each_get_their_own_hyprpaper(self):
+        self.basic()
+        a = self.start(HYPRLAND_INSTANCE_SIGNATURE="sess-A")
+        self.assertTrue(self.wait_for(lambda: self.count("hyprpaper-start") == 1 and self.count("mpvpaper-start") == 1))
+        b = self.start(HYPRLAND_INSTANCE_SIGNATURE="sess-B")
+        self.assertTrue(self.wait_for(lambda: self.count("hyprpaper-start") == 2 and self.count("mpvpaper-start") == 2), self.events())
+        for sig in ("sess-A", "sess-B"):
+            self.assertEqual((self.rt(sig) / "static.state").read_text().strip(), "started-unverified")
+        self.terminate(a)
+        self.terminate(b)
 
     # ---- session environment and static guarantees ------------------------------------
     def test_outside_a_hyprland_session_nothing_starts(self):
