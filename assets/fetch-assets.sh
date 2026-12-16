@@ -2,18 +2,38 @@
 # Fox Den Midnight — verified animated asset installer.
 #
 # Installs the media listed in assets/manifest.toml into a per-user directory.
-# Every file is checksum-verified in a private temporary directory BEFORE it
-# replaces anything, and is then moved into place atomically. The script never
-# uses sudo, never writes to system directories and never deletes originals.
+# Every file is size- and SHA-256-verified in a private temporary directory
+# BEFORE it is installed. The script never uses sudo, never writes to system
+# directories and never deletes originals.
+#
+# Installation is per asset, not all-or-nothing for the set: each asset is
+# installed or refused on its own and the exit status reports any refusal.
+#
+# A missing destination is filled with an atomic no-clobber operation (link(2)
+# or renameat2 NOREPLACE, see fsop.py), so a file that appears while the asset
+# is being staged is preserved and reported, never overwritten. --force replaces
+# a differing regular file only if it is still the very file that was inspected
+# (device, inode, size and mtime recorded before staging); the old file is first
+# kept as a hard link (or verified copy) under a freshly reserved backup name and
+# is swapped out with renameat2 EXCHANGE where the filesystem supports it.
 #
 # Exit status: 0 success | 1 check failed or some assets failed
 #              2 usage, unsafe manifest or unsafe destination
 #              3 nothing could be fetched because assets are unpublished
 #
-# Installs are serialized with flock on DEST/.fetch-assets.lock. A replaced file
-# is first preserved under a unique NAME.replaced-<UTC>-<pid>[-n] name; if that
-# backup cannot be made, the file is not replaced. Only regular files are ever
-# replaced: symlinks, directories and other objects are refused.
+# Cooperating installers are serialized with flock on DEST/.fetch-assets.lock.
+# The lock descriptor is opened by fsop.py with O_NOFOLLOW|O_NONBLOCK and must be
+# a regular file, so a symlink or FIFO at that path is refused instead of being
+# followed or blocking. The lock only serializes copies of this script; it is NOT
+# what protects the destination from other programs (the no-clobber and identity
+# checks above do). Supported model: a trusted, user-controlled destination
+# directory and a stable lock pathname. Replacing the lock file while installers
+# run, or an arbitrary same-user process rewriting the directory, is out of scope.
+#
+# A replaced file is preserved under a unique NAME.replaced-<UTC>-<pid>[-n] name
+# that is reserved atomically; if the backup cannot be made, the file is not
+# replaced. Only regular files are ever replaced: symlinks, directories and other
+# objects are refused.
 set -Eeuo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -51,8 +71,10 @@ Options:
   --all                 Select every asset, including optional variants
   --force               Replace a differing regular destination file. The old
                         file is kept as NAME.replaced-<UTC>-<pid>[-n]; if the
-                        backup fails the file is left alone. Symlinks and
-                        directories are always refused.
+                        backup fails, or the file changed while the new one was
+                        being fetched, it is left alone. Symlinks and
+                        directories are always refused. Missing destinations are
+                        never overwritten, with or without --force.
   --no-legacy           Do not create legacy-name compatibility symlinks
   --strict              With --check, require role filenames (not legacy only)
   --manifest FILE       Use another manifest (default: assets/manifest.toml)
@@ -232,33 +254,39 @@ fi
 # ---- install -----------------------------------------------------------------
 [[ -d "$dest" ]] || mkdir -p -- "$dest"
 [[ -w "$dest" ]] || die "destination is not writable: $dest"
-command -v flock >/dev/null 2>&1 || die "missing required command: flock"
 
-# Destination lock. The path is never followed through a symlink and never
-# created through one: it is created with O_EXCL (noclobber) and opened
-# read-only (flock needs no write access). After opening, and again after the
-# lock is held, the path must still be the same regular file as descriptor 9;
-# otherwise it was replaced and the open is retried, so two installers can never
-# hold locks on different inodes.
+# Destination lock, held by a small helper (fsop.py lock) that opens the lock
+# path with O_NOFOLLOW|O_NONBLOCK, requires a regular file and flocks it within a
+# bounded time. The helper keeps the lock for as long as descriptor 9 (the write
+# end of its stdin) stays open, so the lock also ends if this script is killed.
+# Descriptor 9 is closed in curl and cp so they cannot extend the lock's life.
 lock="$dest/.fetch-assets.lock"
-lock_ok() { [[ ! -L "$lock" && -f "$lock" ]] && { [[ ! -e /proc/self/fd/9 ]] || [[ "$lock" -ef /proc/self/fd/9 ]]; }; }
-locked=0
-for _attempt in 1 2 3 4 5; do
-    [[ ! -L "$lock" ]] || die "refusing symlinked lock path: $lock (remove it and retry)"
-    if [[ -e "$lock" ]]; then
-        [[ -f "$lock" ]] || die "refusing non-regular lock path: $lock (remove it and retry)"
-    else
-        ( set -C; : >"$lock" ) 2>/dev/null || true # losing a creation race is fine
-    fi
-    exec 9<"$lock" || die "cannot open lock file: $lock"
-    lock_ok || { exec 9<&-; continue; }
-    flock -w "${FOX_DEN_LOCK_TIMEOUT:-300}" 9 || die "another fetch-assets run holds $lock"
-    if lock_ok; then locked=1; break; fi
-    exec 9<&-
-done
-((locked)) || die "lock file $lock keeps changing; refusing to continue"
+lock_timeout="${FOX_DEN_LOCK_TIMEOUT:-300}"
+[[ "$lock_timeout" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "FOX_DEN_LOCK_TIMEOUT must be a number of seconds"
+fsop() { python3 -I "$script_dir/fsop.py" "$@"; }
+ident_of() { fsop ident "$1" 2>/dev/null; }
+coproc LOCKER { exec python3 -I "$script_dir/fsop.py" lock "$lock" "$lock_timeout"; }
+lock_pid="$LOCKER_PID"
+exec 9>&"${LOCKER[1]}"
+lock_reply=""
+read -r -t "$(( ${lock_timeout%%.*} + 30 ))" lock_reply <&"${LOCKER[0]}" || true
+lock_r="${LOCKER[0]}"; lock_w="${LOCKER[1]}"
+exec {lock_r}<&- {lock_w}>&-
+case "$lock_reply" in
+    LOCKED) ;;
+    SYMLINK) die "refusing symlinked lock path: $lock (remove it and retry)" ;;
+    SPECIAL) die "refusing non-regular lock path: $lock (remove it and retry)" ;;
+    BUSY) die "another fetch-assets run holds $lock" ;;
+    CHANGING) die "lock file $lock keeps changing; refusing to continue" ;;
+    ERROR*) die "cannot take the install lock: ${lock_reply#ERROR }" ;;
+    *) die "cannot take the install lock (helper failed)" ;;
+esac
 work="$(mktemp -d -- "$dest/.fetch-assets.XXXXXX")"
-cleanup() { rm -rf -- "$work"; }
+cleanup() {
+    rm -rf -- "$work"
+    exec 9>&- # end of input tells the lock helper to release and exit
+    wait "$lock_pid" 2>/dev/null || true
+}
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -275,20 +303,39 @@ state_of() { # index
     if file_ok "$t" "${sizes[$1]}" "${shas[$1]}"; then printf ok; else printf mismatch; fi
 }
 
-# Preserve $1 under a name that does not exist yet; print the name. A hard link
-# is atomic and cannot overwrite; without hard links fall back to a no-clobber copy.
+# Preserve $1 under a backup name reserved by this call; print the name.
+# $2 is the identity of $1 recorded before staging. Returns 0 on success, 1 when
+# no backup could be made, 4 when $1 is no longer that file (nothing is left behind).
+#   1. ln (link(2)) reserves the name atomically: it cannot replace anything and
+#      the backup is the same inode as the file about to be replaced.
+#   2. Without hard links, the name is reserved with a noclobber (O_EXCL) empty
+#      file and the content is copied into it, then verified.
+# A name that already exists, whoever made it, is skipped and never deleted or
+# modified; only a file this call created is ever removed.
 make_backup() {
-    local target="$1" stamp n=0 candidate
+    local target="$1" expected="$2" stamp n=0 candidate
     stamp="$(date -u +%Y%m%dT%H%M%SZ)"
     while ((n < 1000)); do
         candidate="$target.replaced-$stamp-$$"
         ((n == 0)) || candidate+="-$n"
-        if [[ -e "$candidate" || -L "$candidate" ]]; then ((++n)); continue; fi
-        if ln -- "$target" "$candidate" 2>/dev/null; then printf '%s' "$candidate"; return 0; fi
-        if cp -p --no-clobber -- "$target" "$candidate" 2>/dev/null && cmp -s -- "$target" "$candidate"; then
+        ((++n))
+        if [[ -e "$candidate" || -L "$candidate" ]]; then continue; fi
+        if ln -- "$target" "$candidate" 2>/dev/null; then
+            # We created this link, so it is ours to remove if it is the wrong file.
+            if [[ "$(ident_of "$candidate")" == "$expected" ]]; then printf '%s' "$candidate"; return 0; fi
+            rm -f -- "$candidate"; return 4
+        fi
+        if [[ -e "$candidate" || -L "$candidate" ]]; then continue; fi # lost a race for the name
+        # No hard links here: reserve the name, then copy into our own file.
+        if ! ( set -C; : >"$candidate" ) 2>/dev/null; then continue; fi
+        if [[ "$(ident_of "$target")" == "$expected" ]] \
+           && cp -p -- "$target" "$candidate" 2>/dev/null \
+           && cmp -s -- "$target" "$candidate" \
+           && [[ "$(ident_of "$target")" == "$expected" ]]; then
             printf '%s' "$candidate"; return 0
         fi
         rm -f -- "$candidate"
+        [[ "$(ident_of "$target")" == "$expected" ]] || return 4
         return 1
     done
     return 1
@@ -309,7 +356,9 @@ stage() {
         command -v curl >/dev/null 2>&1 || { printf 'FAILED    %s (curl not found)\n' "${names[i]}" >&2; return 1; }
         url="${dist_base%/}/${rels[i]}"
         # 9>&-: the child must not inherit (and so outlive) the installer lock.
-        if ! curl --fail --silent --show-error --location \
+        # -q must be the first argument: it stops curl reading ~/.curlrc (or $CURL_HOME),
+        # which could otherwise disable certificate verification or add proxies.
+        if ! curl -q --fail --silent --show-error --location \
                 --proto '=https' --proto-redir '=https' \
                 --connect-timeout 15 --max-time 900 --max-filesize "${sizes[i]}" \
                 --output "$out" -- "$url" 9>&-; then
@@ -349,6 +398,7 @@ for i in "${!ids[@]}"; do
     selected "$i" || continue
     target="$dest/${names[i]}"
     state="$(state_of "$i")"
+    before=""
     case "$state" in
         ok)
             printf 'UNCHANGED %s\n' "${names[i]}"
@@ -361,7 +411,8 @@ for i in "${!ids[@]}"; do
             if ((! force)); then
                 printf 'REFUSED   %s exists but differs; keeping it (use --force to replace)\n' "${names[i]}" >&2
                 ((++failures)); continue
-            fi ;;
+            fi
+            before="$(ident_of "$target")" ;;
     esac
     rc=0; stage "$i" || rc=$?
     case "$rc" in
@@ -370,17 +421,38 @@ for i in "${!ids[@]}"; do
         *) ((++failures)); continue ;;
     esac
     chmod 0644 -- "$work/${names[i]}.part"
+    part="$work/${names[i]}.part"
+    backup=""
     if [[ "$state" == mismatch ]]; then
-        if ! backup="$(make_backup "$target")"; then
-            printf 'FAILED    %s (could not preserve the existing file; not replaced)\n' "${names[i]}" >&2
-            rm -f -- "$work/${names[i]}.part"; ((++failures)); continue
+        # Forced replacement of the file inspected before staging, and only that file.
+        if [[ -L "$target" || ! -f "$target" || "$(ident_of "$target")" != "$before" ]]; then
+            printf 'REFUSED   %s changed while the new file was being fetched; keeping it\n' "${names[i]}" >&2
+            rm -f -- "$part"; ((++failures)); continue
         fi
-        printf 'BACKUP    %s\n' "$backup"
+        brc=0; backup="$(make_backup "$target" "$before")" || brc=$?
+        if ((brc == 4)); then
+            printf 'REFUSED   %s changed while it was being preserved; keeping it\n' "${names[i]}" >&2
+            rm -f -- "$part"; ((++failures)); continue
+        elif ((brc != 0)); then
+            printf 'FAILED    %s (could not preserve the existing file; not replaced)\n' "${names[i]}" >&2
+            rm -f -- "$part"; ((++failures)); continue
+        fi
+        irc=0; fsop swap "$part" "$target" "$before" || irc=$?
+    else
+        irc=0; fsop noclobber "$part" "$target" || irc=$?
     fi
-    if ! mv -fT -- "$work/${names[i]}.part" "$target"; then
-        printf 'FAILED    %s (could not install)\n' "${names[i]}" >&2
-        ((++failures)); continue
-    fi
+    case "$irc" in
+        0) ;;
+        17|4)
+            if [[ -n "$backup" ]]; then rm -f -- "$backup"; fi # our own, now unnecessary, link
+            printf 'REFUSED   %s was created or changed by something else during installation; keeping it\n' "${names[i]}" >&2
+            ((++failures)); continue ;;
+        *)
+            if [[ -n "$backup" ]]; then rm -f -- "$backup"; fi
+            printf 'FAILED    %s (could not install)\n' "${names[i]}" >&2
+            ((++failures)); continue ;;
+    esac
+    [[ -z "$backup" ]] || printf 'BACKUP    %s\n' "$backup"
     printf 'INSTALLED %s\n' "${names[i]}"
     ((++changed))
     link_legacy "$i"

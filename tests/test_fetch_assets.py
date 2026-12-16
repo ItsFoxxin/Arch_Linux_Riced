@@ -11,6 +11,7 @@ import stat
 import subprocess
 import tempfile
 import textwrap
+import time
 import tomllib
 import unittest
 
@@ -76,16 +77,23 @@ class Fixture:
         self.curl_log = self.tmp / "curl.log"
         self.default_curl()
 
-    def default_curl(self):
+    def default_curl(self, hook=None, hook_for="max.mp4"):
         """Stand-in for curl: serves self.release for https://fixture.invalid/release/<name>.
 
-        It records its arguments and whether the installer lock (fd 9) leaked into it.
-        Nothing else is reachable, so no test touches the network or file:// transport.
+        It records its arguments, whether the installer lock (fd 9) leaked into it
+        and whether it would have read a curl configuration file (it is only safe
+        when -q is the first argument). Nothing else is reachable, so no test
+        touches the network or file:// transport. `hook` is bash that runs while
+        the asset named `hook_for` is being fetched, i.e. while the installer is
+        staging it, to mutate the destination deterministically.
         """
+        run_hook = f'case "$url" in */{hook_for}) {hook} ;; esac\n' if hook else ""
         self.fake_curl(
             f'[[ -e /proc/$$/fd/9 ]] && echo LOCK-FD-LEAKED >> "{self.curl_log}"\n'
+            f'[[ "$1" != -q && -e "$HOME/.curlrc" ]] && echo CURLRC-LOADED >> "{self.curl_log}"\n'
             'args=("$@"); url="${args[-1]}"; out=""\n'
             'for ((i = 0; i < ${#args[@]}; i++)); do [[ "${args[i]}" == --output ]] && out="${args[i+1]}"; done\n'
+            + run_hook +
             f'case "$url" in https://fixture.invalid/release/*) src="{self.release}/${{url##*/}}" ;; *) exit 7 ;; esac\n'
             '[[ -f "$src" ]] || exit 22\n'
             'cp -- "$src" "$out"'
@@ -201,14 +209,28 @@ class FetchAssetsTests(unittest.TestCase):
 
     def test_interrupted_download_leaves_nothing_and_keeps_existing_file(self):
         f = Fixture(self)
+        f.dest.mkdir()
+        existing = f.dest / "max.mp4"
+        existing.write_bytes(b"user's existing file")
+        inode = existing.stat().st_ino
         f.fake_curl('while (($#)); do [[ "$1" == --output ]] && { out="$2"; break; }; shift; done\n'
                     'printf partial > "$out"; exit 18')
-        result = f.run("--only", "desktop-max", "--base-url", "https://example.invalid/none")
+        # The destination really exists and a forced replacement was requested:
+        # the failed download must not touch it, back it up or leave debris.
+        self.assertTrue(existing.is_file())
+        result = f.run("--only", "desktop-max", "--force", "--base-url", "https://example.invalid/none")
         self.assertEqual(result.returncode, 1)
         self.assertIn("interrupted", result.stderr)
-        self.assertFalse((f.dest / "max.mp4").exists())
+        self.assertTrue(f.curl_log.exists(), "the download must actually have been attempted")
+        self.assertEqual(existing.read_bytes(), b"user's existing file")
+        self.assertEqual(existing.stat().st_ino, inode)
+        self.assertEqual(list(f.dest.glob("*.replaced-*")), [])
         self.assertEqual(f.leftovers(), [])
-        self.assertTrue(f.curl_log.exists())
+        # And with no existing file, nothing is created either.
+        existing.unlink()
+        self.assertEqual(f.run("--only", "desktop-max", "--base-url", "https://example.invalid/none").returncode, 1)
+        self.assertFalse(existing.exists())
+        self.assertEqual(f.leftovers(), [])
 
     def test_unsafe_manifest_filenames_are_rejected(self):
         for bad in ("../escape.mp4", "/abs.mp4", "sub/dir.mp4", ".hidden", "a b.mp4", "x..y"):
@@ -343,17 +365,70 @@ class FetchAssetsTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), Fixture.CONTENT["desktop-max"])
 
     def test_backup_name_collision_never_overwrites(self):
+        # Deterministic: the date is pinned and the installer's own pid is known
+        # up front because the wrapper shell exec()s into it, so the first three
+        # backup names are occupied before it starts.
         f = Fixture(self)
         f.dest.mkdir()
         self.fake_tool(f, "date", 'echo 20260101T000000Z')
-        # A shell that always reports the same pid makes the whole name collide.
         target = f.dest / "max.mp4"
-        for n in range(3):
-            target.write_bytes(f"original {n}".encode())
-            result = f.run("--only", "desktop-max", "--force")
-            self.assertEqual(result.returncode, 0, result.stderr)
+        target.write_bytes(b"the original")
+        prelude = ('for s in "" -1 -2; do printf "foreign$s" > "$FOXDEST/max.mp4.replaced-20260101T000000Z-$$$s"; done')
+        result = self.run_wrapped(f, prelude, "--only", "desktop-max", "--force")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        backups = {p.name: p.read_bytes() for p in f.dest.glob("max.mp4.replaced-*")}
+        self.assertEqual(sorted(backups.values()), [b"foreign", b"foreign-1", b"foreign-2", b"the original"])
+        self.assertEqual(target.read_bytes(), Fixture.CONTENT["desktop-max"])
+        self.assertEqual(f.leftovers(), [])
+
+    def run_wrapped(self, f, prelude, *args):
+        """Run the installer after `prelude`, in the same process (exec keeps $$)."""
+        return subprocess.run(
+            ["bash", "-c", prelude + '\nexec "$0" "$@"', str(FETCH), "--manifest", str(f.manifest), "--dest", str(f.dest), *args],
+            capture_output=True, text=True,
+            env={**os.environ, "HOME": str(f.tmp / "home"), "PATH": f"{f.bin}:{os.environ['PATH']}", "FOXDEST": str(f.dest)})
+
+    def test_backup_name_lost_in_a_race_is_never_deleted(self):
+        # The ln stand-in creates a foreign file at the exact name the installer is
+        # about to claim, then runs the real ln, which must fail with EEXIST. The
+        # installer must move on to another name and must not delete the foreign one.
+        f = Fixture(self)
+        f.dest.mkdir()
+        self.fake_tool(f, "date", 'echo 20260101T000000Z')
+        (f.dest / "max.mp4").write_bytes(b"the original")
+        real_ln = shutil.which("ln")
+        once = f.tmp / "raced-once"
+        self.fake_tool(f, "ln", f'if [[ "$1" != -s && ! -e "{once}" ]]; then : > "{once}"; printf foreign-raced > "${{@: -1}}"; fi\nexec "{real_ln}" "$@"')
+        result = f.run("--only", "desktop-max", "--force")
+        self.assertEqual(result.returncode, 0, result.stderr)
         contents = sorted(p.read_bytes() for p in f.dest.glob("max.mp4.replaced-*"))
-        self.assertEqual(contents, [b"original 0", b"original 1", b"original 2"])
+        self.assertIn(b"foreign-raced", contents)
+        self.assertIn(b"the original", contents)
+        self.assertEqual(f.leftovers(), [])
+
+    def test_copy_fallback_reserves_its_name_and_removes_only_its_own_file(self):
+        # No hard links: the installer reserves the name with an exclusive create.
+        # A failing copy must remove that reservation and nothing else.
+        f = Fixture(self)
+        f.dest.mkdir()
+        self.fake_tool(f, "date", 'echo 20260101T000000Z')
+        (f.dest / "max.mp4").write_bytes(b"precious")
+        self.fake_tool(f, "ln", '[[ "$1" == -s ]] && exec "$(type -P -a ln | sed -n 2p)" "$@"; exit 1')
+        self.fake_tool(f, "cp", 'for a in "$@"; do [[ "$a" == *.replaced-* ]] && exit 1; done; exec "$(type -P -a cp | sed -n 2p)" "$@"')
+        prelude = 'printf foreign > "$FOXDEST/max.mp4.replaced-20260101T000000Z-$$"'
+        result = self.run_wrapped(f, prelude, "--only", "desktop-max", "--force")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("could not preserve", result.stderr)
+        self.assertEqual((f.dest / "max.mp4").read_bytes(), b"precious")
+        remaining = {p.read_bytes() for p in f.dest.glob("max.mp4.replaced-*")}
+        self.assertEqual(remaining, {b"foreign"}, "only the foreign file may remain")
+        # Working copy fallback: succeeds into a reserved name with identical bytes.
+        self.fake_tool(f, "cp", 'exec "$(type -P -a cp | sed -n 2p)" "$@"')
+        for p in f.dest.glob("max.mp4.replaced-*"):
+            p.unlink()
+        result = self.run_wrapped(f, prelude, "--only", "desktop-max", "--force")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(p.read_bytes() for p in f.dest.glob("max.mp4.replaced-*")), [b"foreign", b"precious"])
 
     def test_concurrent_installs_are_serialized_without_spurious_backups(self):
         f = Fixture(self)
@@ -374,13 +449,14 @@ class FetchAssetsTests(unittest.TestCase):
         f.dest.mkdir()
         (f.dest / "max.mp4").write_bytes(b"precious")
         self.fake_tool(f, "ln", f'[[ "$1" == -s ]] && exec "$(type -P -a ln | sed -n 2p)" "$@"; exit 1')
-        self.fake_tool(f, "cp", f'for a in "$@"; do [[ "$a" == --no-clobber ]] && exit 1; done; exec "$(type -P -a cp | sed -n 2p)" "$@"')
+        self.fake_tool(f, "cp", f'for a in "$@"; do [[ "$a" == *.replaced-* ]] && exit 1; done; exec "$(type -P -a cp | sed -n 2p)" "$@"')
         result = f.run("--force")
         self.assertEqual(result.returncode, 1)
         self.assertIn("could not preserve", result.stderr)
         self.assertEqual((f.dest / "max.mp4").read_bytes(), b"precious")
         self.assertTrue((f.dest / "static.png").is_file(), "remaining assets must still install")
         self.assertEqual(f.leftovers(), [])
+        self.assertEqual(list(f.dest.glob("*.replaced-*")), [], "a failed backup must leave no reserved name behind")
 
     def test_directory_target_is_refused_cleanly_even_with_force(self):
         f = Fixture(self)
@@ -443,6 +519,9 @@ class FetchAssetsTests(unittest.TestCase):
         log = f.curl_log.read_text()
         self.assertIn("--proto =https ", log)
         self.assertIn("--proto-redir =https", log)
+        self.assertNotIn("--insecure", log)
+        self.assertNotIn(" -k", log)
+        self.assertNotIn("--cacert", log)
         self.assertNotIn("file://", log)
         self.assertNotIn("LOCK-FD-LEAKED", log, "curl must not inherit the installer lock")
         sources = "".join(p.read_text() for p in (ROOT / "assets").glob("*") if p.suffix in {".sh", ".py"})
@@ -525,22 +604,85 @@ class FetchAssetsTests(unittest.TestCase):
         self.assertFalse((f.dest / "max.mp4").exists())
         self.assertEqual(f.leftovers(), [])
 
-    def test_lock_replaced_during_acquisition_is_detected(self):
+    def test_lock_replaced_while_waiting_is_followed_to_the_new_file(self):
+        # An outside holder owns the old lock inode. While the installer waits for
+        # it, the lock file is replaced by a new inode and the old holder exits.
+        # The installer must end up holding the lock on the file now at the path.
         f = Fixture(self)
         f.dest.mkdir()
         lock = f.dest / ".fetch-assets.lock"
+        holder = subprocess.Popen(["flock", str(lock), "sleep", "30"], start_new_session=True)
+        self.addCleanup(lambda: (os.killpg(holder.pid, 9) if holder.poll() is None else None))
+        for _ in range(100):
+            if lock.exists() and subprocess.run(["flock", "-n", str(lock), "true"]).returncode != 0:
+                break
+            time.sleep(0.05)
+        proc = subprocess.Popen([str(FETCH), "--manifest", str(f.manifest), "--dest", str(f.dest), "--only", "desktop-max"],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                env={**os.environ, "HOME": str(f.tmp), "PATH": f"{f.bin}:{os.environ['PATH']}"})
+        time.sleep(0.6)  # the installer is now polling the old inode
+        old_inode = lock.stat().st_ino
+        lock.unlink()
         lock.write_text("")
-        # A flock shim that swaps the lock file for a new inode right after the
-        # first acquisition, as a concurrent cleaner would.
-        real = shutil.which("flock")
-        marker = f.tmp / "swapped"
-        calls = f.tmp / "flock.calls"
-        self.fake_tool(f, "flock", f'echo call >> "{calls}"\nif [[ ! -e "{marker}" ]]; then touch "{marker}"; "{real}" "$@"; rc=$?; rm -f "{lock}"; : > "{lock}"; exit $rc; fi\nexec "{real}" "$@"')
-        result = f.run("--only", "desktop-max")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(marker.exists(), "the swap must have happened")
-        self.assertEqual(calls.read_text().count("call"), 2, "the replaced lock must be re-acquired")
+        os.killpg(holder.pid, 9)  # flock forks the command: end the whole group
+        holder.wait()
+        out, err = proc.communicate(timeout=30)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertNotEqual(lock.stat().st_ino, old_inode)
         self.assertTrue((f.dest / "max.mp4").is_file())
+
+    def test_fifo_at_the_lock_path_is_refused_without_blocking(self):
+        f = Fixture(self)
+        f.dest.mkdir()
+        os.mkfifo(f.dest / ".fetch-assets.lock")
+        result = subprocess.run([str(FETCH), "--manifest", str(f.manifest), "--dest", str(f.dest)],
+                                capture_output=True, text=True, timeout=20,
+                                env={**os.environ, "HOME": str(f.tmp), "PATH": f"{f.bin}:{os.environ['PATH']}",
+                                     "FOX_DEN_LOCK_TIMEOUT": "300"})
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("non-regular lock path", result.stderr)
+        self.assertFalse((f.dest / "max.mp4").exists())
+
+    def test_lock_path_is_never_followed_even_to_a_readable_regular_file(self):
+        f = Fixture(self)
+        f.dest.mkdir()
+        other = f.tmp / "other-file"
+        other.write_text("x")
+        (f.dest / ".fetch-assets.lock").symlink_to(other)
+        result = f.run()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("symlinked lock path", result.stderr)
+        self.assertEqual(other.read_text(), "x")
+
+    def test_lock_descriptor_is_held_by_a_helper_that_exits_with_the_installer(self):
+        f = Fixture(self)
+        self.assertEqual(f.run("--only", "desktop-max").returncode, 0)
+        lock = f.dest / ".fetch-assets.lock"
+        self.assertEqual(subprocess.run(["flock", "-n", str(lock), "true"]).returncode, 0,
+                         "the lock must be released when the installer exits")
+
+    def test_curl_never_reads_a_configuration_file(self):
+        f = Fixture(self)
+        (f.tmp / "home").mkdir()
+        (f.tmp / "home" / ".curlrc").write_text("insecure\nproxy = http://evil.invalid\n")
+        result = f.run("--only", "desktop-max", env={"CURL_HOME": str(f.tmp / "home")})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        log = f.curl_log.read_text()
+        self.assertNotIn("CURLRC-LOADED", log, "curl must be told -q before any other argument")
+        for line in log.splitlines():
+            if line.startswith(("-q ", "--")):
+                self.assertTrue(line.startswith("-q --fail"), line)
+        self.assertIn("--proto =https", log)
+        self.assertIn("--proto-redir =https", log)
+
+    def test_curl_invocation_puts_q_first(self):
+        f = Fixture(self)
+        f.fake_curl('printf "%s\\n" "$1" >> "$HOME/first-arg"\nexit 22')
+        (f.tmp / "home").mkdir()
+        f.run("--only", "desktop-max")
+        self.assertEqual((f.tmp / "home" / "first-arg").read_text().split(), ["-q"])
+        source = FETCH.read_text()
+        self.assertRegex(source, r"curl -q --fail")
 
     def test_only_rejects_newlines_instead_of_truncating(self):
         f = Fixture(self)
@@ -571,6 +713,178 @@ class FetchAssetsTests(unittest.TestCase):
         f = Fixture(self)
         self.assertEqual(f.run("--only", "desktop-max").returncode, 0)
         self.assertNotIn("LOCK-FD-LEAKED", f.curl_log.read_text())
+
+
+class DestinationMutationTests(unittest.TestCase):
+    """The destination changes while an asset is being staged (the fake curl does it)."""
+
+    def mutate(self, hook, *, existing=None, args=("--only", "desktop-max")):
+        f = Fixture(self)
+        f.dest.mkdir()
+        if existing is not None:
+            (f.dest / "max.mp4").write_bytes(existing)
+        f.default_curl(hook=hook.format(dest=f.dest, tmp=f.tmp))
+        return f, f.run(*args)
+
+    def test_file_created_during_staging_is_preserved(self):
+        for extra in ((), ("--force",)):
+            with self.subTest(extra=extra):
+                f, result = self.mutate('printf "made by someone else" > "{dest}/max.mp4"',
+                                        args=("--only", "desktop-max", *extra))
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("REFUSED", result.stderr)
+                self.assertNotIn("INSTALLED", result.stdout)
+                self.assertEqual((f.dest / "max.mp4").read_bytes(), b"made by someone else")
+                self.assertEqual(list(f.dest.glob("*.replaced-*")), [])
+                self.assertEqual(f.leftovers(), [])
+
+    def test_symlink_created_during_staging_is_not_written_through(self):
+        f, result = self.mutate('ln -s "{tmp}/victim" "{dest}/max.mp4"', args=("--only", "desktop-max", "--force"))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertTrue((f.dest / "max.mp4").is_symlink())
+        self.assertFalse((f.tmp / "victim").exists(), "the dangling link target must not be created")
+        self.assertEqual(f.leftovers(), [])
+
+    def test_other_assets_still_install_when_one_destination_changed(self):
+        f, result = self.mutate('printf mine > "{dest}/max.mp4"', args=())
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual((f.dest / "max.mp4").read_bytes(), b"mine")
+        self.assertEqual((f.dest / "static.png").read_bytes(), Fixture.CONTENT["desktop-static"])
+
+    def test_forced_replacement_aborts_when_the_file_was_swapped_for_another(self):
+        f, result = self.mutate('rm -f "{dest}/max.mp4"; printf "a newer file" > "{dest}/max.mp4"',
+                                existing=b"the file that was inspected", args=("--only", "desktop-max", "--force"))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("changed while", result.stderr)
+        self.assertEqual((f.dest / "max.mp4").read_bytes(), b"a newer file")
+        self.assertEqual(list(f.dest.glob("*.replaced-*")), [], "no backup of a file that was not replaced")
+        self.assertEqual(f.leftovers(), [])
+
+    def test_forced_replacement_aborts_when_the_file_was_edited_in_place(self):
+        f, result = self.mutate('printf " and more" >> "{dest}/max.mp4"',
+                                existing=b"the file that was inspected", args=("--only", "desktop-max", "--force"))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual((f.dest / "max.mp4").read_bytes(), b"the file that was inspected and more")
+        self.assertEqual(list(f.dest.glob("*.replaced-*")), [])
+
+    def test_forced_replacement_aborts_when_the_file_disappeared_or_became_a_symlink(self):
+        for hook in ('rm -f "{dest}/max.mp4"', 'rm -f "{dest}/max.mp4"; ln -s "{tmp}/elsewhere" "{dest}/max.mp4"'):
+            with self.subTest(hook=hook):
+                f, result = self.mutate(hook, existing=b"inspected", args=("--only", "desktop-max", "--force"))
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertFalse((f.dest / "max.mp4").is_file())
+                self.assertFalse((f.tmp / "elsewhere").exists())
+                self.assertEqual(list(f.dest.glob("*.replaced-*")), [])
+
+    def test_forced_backup_is_exactly_the_file_that_was_replaced(self):
+        f, result = self.mutate("true", existing=b"inspected original", args=("--only", "desktop-max", "--force"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (backup,) = f.dest.glob("max.mp4.replaced-*")
+        self.assertEqual(backup.read_bytes(), b"inspected original")
+        self.assertEqual((f.dest / "max.mp4").read_bytes(), Fixture.CONTENT["desktop-max"])
+        self.assertEqual(stat.S_IMODE((f.dest / "max.mp4").stat().st_mode), 0o644)
+
+    def test_size_and_checksum_are_still_enforced_before_installing(self):
+        f = Fixture(self)
+        (f.release / "max.mp4").write_bytes(b"z" * len(Fixture.CONTENT["desktop-max"]))
+        self.assertEqual(f.run("--only", "desktop-max").returncode, 1)
+        (f.release / "max.mp4").write_bytes(Fixture.CONTENT["desktop-max"][:-1])
+        self.assertEqual(f.run("--only", "desktop-max").returncode, 1)
+        self.assertFalse((f.dest / "max.mp4").exists())
+
+
+class FsopHelperTests(unittest.TestCase):
+    """assets/fsop.py exercised directly: the atomic primitives themselves."""
+
+    FSOP = ROOT / "assets" / "fsop.py"
+
+    def run_fsop(self, *args):
+        return subprocess.run(["python3", "-I", str(self.FSOP), *args], capture_output=True, text=True)
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="foxden-fsop-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def test_noclobber_installs_when_absent_and_never_replaces(self):
+        src, dst = self.tmp / "src", self.tmp / "dst"
+        src.write_text("new")
+        self.assertEqual(self.run_fsop("noclobber", str(src), str(dst)).returncode, 0)
+        self.assertEqual(dst.read_text(), "new")
+        self.assertFalse(src.exists(), "the staged file is consumed")
+        src.write_text("newer")
+        self.assertEqual(self.run_fsop("noclobber", str(src), str(dst)).returncode, 17)
+        self.assertEqual(dst.read_text(), "new")
+        self.assertTrue(src.exists())
+
+    def test_noclobber_refuses_even_a_dangling_symlink(self):
+        src, dst = self.tmp / "src", self.tmp / "dst"
+        src.write_text("new")
+        dst.symlink_to(self.tmp / "nowhere")
+        self.assertEqual(self.run_fsop("noclobber", str(src), str(dst)).returncode, 17)
+        self.assertTrue(dst.is_symlink())
+        self.assertFalse((self.tmp / "nowhere").exists())
+
+    def test_swap_replaces_only_the_expected_file(self):
+        src, dst = self.tmp / "src", self.tmp / "dst"
+        dst.write_text("old")
+        ident = self.run_fsop("ident", str(dst)).stdout.strip()
+        src.write_text("new")
+        # A different file now sits at dst: the identity no longer matches.
+        other = self.tmp / "other"
+        other.write_text("someone else's file")
+        os.replace(other, dst)
+        self.assertEqual(self.run_fsop("swap", str(src), str(dst), ident).returncode, 4)
+        self.assertEqual(dst.read_text(), "someone else's file")
+        self.assertEqual(src.read_text(), "new")
+        # With the right identity the swap happens and the old file is returned at src.
+        ident = self.run_fsop("ident", str(dst)).stdout.strip()
+        self.assertEqual(self.run_fsop("swap", str(src), str(dst), ident).returncode, 0)
+        self.assertEqual(dst.read_text(), "new")
+        self.assertEqual(src.read_text(), "someone else's file")
+
+    def test_swap_refuses_symlinks_directories_and_missing_destinations(self):
+        src = self.tmp / "src"
+        src.write_text("new")
+        victim = self.tmp / "victim"
+        victim.write_text("v")
+        ident = self.run_fsop("ident", str(victim)).stdout.strip()
+        link = self.tmp / "link"
+        link.symlink_to(victim)
+        directory = self.tmp / "dir"
+        directory.mkdir()
+        for target in (link, directory, self.tmp / "missing"):
+            self.assertEqual(self.run_fsop("swap", str(src), str(target), ident).returncode, 4, target)
+        self.assertEqual(victim.read_text(), "v")
+        self.assertEqual(src.read_text(), "new")
+
+    def test_swap_detects_in_place_modification(self):
+        src, dst = self.tmp / "src", self.tmp / "dst"
+        dst.write_text("old")
+        ident = self.run_fsop("ident", str(dst)).stdout.strip()
+        with open(dst, "a") as handle:
+            handle.write(" edited")
+        src.write_text("new")
+        self.assertEqual(self.run_fsop("swap", str(src), str(dst), ident).returncode, 4)
+        self.assertEqual(dst.read_text(), "old edited")
+
+    def test_lock_helper_refuses_symlink_and_fifo_quickly_and_releases_on_exit(self):
+        link = self.tmp / "link.lock"
+        link.symlink_to(self.tmp / "target")
+        self.assertEqual(subprocess.run(["python3", "-I", str(self.FSOP), "lock", str(link), "60"],
+                                        capture_output=True, text=True, timeout=10, input="").stdout.strip(), "SYMLINK")
+        self.assertFalse((self.tmp / "target").exists())
+        fifo = self.tmp / "fifo.lock"
+        os.mkfifo(fifo)
+        self.assertEqual(subprocess.run(["python3", "-I", str(self.FSOP), "lock", str(fifo), "60"],
+                                        capture_output=True, text=True, timeout=10, input="").stdout.strip(), "SPECIAL")
+        (self.tmp / "d.lock").mkdir()
+        self.assertEqual(subprocess.run(["python3", "-I", str(self.FSOP), "lock", str(self.tmp / "d.lock"), "60"],
+                                        capture_output=True, text=True, timeout=10, input="").stdout.strip(), "SPECIAL")
+        plain = self.tmp / "plain.lock"
+        out = subprocess.run(["python3", "-I", str(self.FSOP), "lock", str(plain), "5"],
+                             capture_output=True, text=True, timeout=10, input="")
+        self.assertEqual(out.stdout.strip(), "LOCKED")
+        self.assertEqual(subprocess.run(["flock", "-n", str(plain), "true"]).returncode, 0)
 
 
 class RepositoryManifestTests(unittest.TestCase):
@@ -608,9 +922,16 @@ class RepositoryManifestTests(unittest.TestCase):
         self.assertEqual(offenders, [])
 
 
-@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg not installed")
+HAVE_FFMPEG = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+# Hosted CI sets this so a missing FFmpeg is a failure, never a silent skip.
+REQUIRE_ENCODER_TESTS = os.environ.get("FOX_DEN_REQUIRE_ENCODER_TESTS") == "1"
+
+
+@unittest.skipUnless(HAVE_FFMPEG or REQUIRE_ENCODER_TESTS, "ffmpeg not installed")
 class EncodeDesktopTests(unittest.TestCase):
     def setUp(self):
+        if REQUIRE_ENCODER_TESTS and not HAVE_FFMPEG:
+            self.fail("FOX_DEN_REQUIRE_ENCODER_TESTS=1 but ffmpeg/ffprobe are not installed")
         self.tmp = Path(tempfile.mkdtemp(prefix="foxden-encode-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.source = self.tmp / "src.mp4"
@@ -619,8 +940,93 @@ class EncodeDesktopTests(unittest.TestCase):
                         "sine=duration=1", "-c:v", "libx264", "-c:a", "aac", "-shortest",
                         str(self.source)], check=True)
 
-    def encode(self, *args):
-        return subprocess.run([str(ENCODE), "--input", str(self.source), *args], capture_output=True, text=True)
+    def encode(self, *args, hook=None):
+        """Run the encoder. `hook` is bash run by a stand-in ffmpeg while it is
+        encoding, so the destination can be mutated at a deterministic moment."""
+        env = os.environ.copy()
+        if hook:
+            shim = self.tmp / "bin"
+            shim.mkdir(exist_ok=True)
+            script = shim / "ffmpeg"
+            script.write_text(f'#!/usr/bin/env bash\n{hook}\nexec "{shutil.which("ffmpeg")}" "$@"\n')
+            script.chmod(0o755)
+            env["PATH"] = f"{shim}:{env['PATH']}"
+        return subprocess.run([str(ENCODE), "--input", str(self.source), *args], capture_output=True, text=True, env=env)
+
+    def debris(self):
+        return [p.name for p in self.tmp.iterdir() if p.name.startswith(".encode")]
+
+    def test_output_created_during_encoding_is_preserved(self):
+        out = self.tmp / "out.mp4"
+        result = self.encode("--output", str(out), "--size", "320x180", hook=f'printf "made by another process" > "{out}"')
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertNotIn("Wrote", result.stdout)
+        self.assertIn("appeared while encoding", result.stderr)
+        self.assertEqual(out.read_bytes(), b"made by another process")
+        self.assertEqual(self.debris(), [])
+
+    def test_symlink_created_during_encoding_is_never_written_through(self):
+        out, victim = self.tmp / "out.mp4", self.tmp / "victim.mp4"
+        victim.write_bytes(b"original media")
+        for force in ((), ("--force",)):
+            with self.subTest(force=force):
+                out.unlink(missing_ok=True)
+                result = self.encode("--output", str(out), "--size", "320x180", *force, hook=f'ln -s "{victim}" "{out}"')
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertNotIn("Wrote", result.stdout)
+                self.assertTrue(out.is_symlink())
+                self.assertEqual(victim.read_bytes(), b"original media")
+                self.assertEqual(self.debris(), [])
+
+    def test_forced_output_replaced_by_a_protected_asset_alias_is_refused(self):
+        assets = self.tmp / "assets"
+        assets.mkdir()
+        original = assets / "foxden-desktop-medium.mp4"
+        original.write_bytes(b"original media")
+        out = assets / "derived.mp4"
+        out.write_bytes(b"old derived output")
+        result = self.encode("--output", str(out), "--size", "320x180", "--force",
+                             hook=f'rm -f "{out}"; ln "{original}" "{out}"')
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertNotIn("Wrote", result.stdout)
+        self.assertEqual(original.read_bytes(), b"original media")
+        self.assertEqual(out.read_bytes(), b"original media")
+        self.assertEqual([p.name for p in assets.iterdir() if p.name.startswith(".encode")], [])
+
+    def test_forced_output_replaced_by_a_directory_or_the_input_is_refused(self):
+        out = self.tmp / "out.mp4"
+        out.write_bytes(b"old derived output")
+        result = self.encode("--output", str(out), "--size", "320x180", "--force",
+                             hook=f'rm -f "{out}"; mkdir "{out}"')
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertTrue(out.is_dir())
+        self.assertEqual(list(out.iterdir()), [])
+        out.rmdir()
+        original = self.source.read_bytes()
+        out.write_bytes(b"old derived output")
+        result = self.encode("--output", str(out), "--size", "320x180", "--force",
+                             hook=f'rm -f "{out}"; ln "{self.source}" "{out}"')
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(self.source.read_bytes(), original)
+        self.assertEqual(self.debris(), [])
+
+    def test_forced_replacement_still_works_when_the_new_file_is_a_valid_derived_output(self):
+        out = self.tmp / "out.mp4"
+        out.write_bytes(b"old derived output")
+        result = self.encode("--output", str(out), "--size", "320x180", "--force",
+                             hook=f'printf "rewritten during encode" > "{out}"')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Wrote", result.stdout)
+        self.assertNotEqual(out.read_bytes(), b"rewritten during encode")
+        self.assertEqual(self.debris(), [])
+
+    def test_ffprobe_and_encoder_ran_for_real(self):
+        # Guards T-04: a green run must mean FFmpeg actually encoded something.
+        out = self.tmp / "real.mp4"
+        self.assertEqual(self.encode("--output", str(out), "--size", "320x180").returncode, 0)
+        probe = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                         "stream=codec_name,width,height", "-of", "csv=p=0", str(out)], text=True).strip()
+        self.assertEqual(probe, "h264,320,180")
 
     def test_encode_is_silent_sized_and_leaves_the_original_untouched(self):
         original = self.source.read_bytes()

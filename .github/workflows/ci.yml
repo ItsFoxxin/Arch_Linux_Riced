@@ -56,12 +56,29 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Install GNU Stow
+      - name: Install GNU Stow and FFmpeg
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y stow
+          sudo apt-get install --no-install-recommends -y stow ffmpeg
+          ffmpeg -version | head -n 1
+          ffprobe -version | head -n 1
       - name: Run network helper regression tests
-        run: python3 -m unittest discover -s tests -v
+        env:
+          # Makes the encoder tests fail, instead of skipping, if FFmpeg is missing.
+          FOX_DEN_REQUIRE_ENCODER_TESTS: '1'
+        run: |
+          set -o pipefail
+          python3 -m unittest discover -s tests -v 2>&1 | tee test-output.txt
+          if grep -Eq '\.\.\. skipped|skipped=' test-output.txt; then
+            echo '::error::a test was skipped; the encoder suite must run in CI'
+            exit 1
+          fi
+          encoder_ok="$(grep -Ec 'EncodeDesktopTests.*\.\.\. ok$' test-output.txt)"
+          echo "encoder tests executed and passed: ${encoder_ok}"
+          if [ "${encoder_ok}" -lt 15 ]; then
+            echo '::error::fewer encoder tests ran than expected'
+            exit 1
+          fi
       - name: Exercise Stow install, reinstall, and removal in a temporary home
         run: python3 ci/stow_smoke.py
 

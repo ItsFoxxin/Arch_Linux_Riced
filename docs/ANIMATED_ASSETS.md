@@ -12,7 +12,8 @@ Reproducible, checksum-verified handling of the Fox Den Midnight animated media.
 | `assets/fetch-assets.sh` | Verify and install assets into a per-user directory (no sudo, no system paths) |
 | `assets/encode-desktop.sh` | Optional silent 1080p desktop encode that never overwrites originals |
 | `assets/manifest_tool.py` | Manifest validator used by the fetcher (rejects unsafe names and bad checksums) |
-| `tests/test_fetch_assets.py` | Fixture tests run by the existing `unittest discover` CI step |
+| `assets/fsop.py` | Small atomic helpers shared by both scripts: no-clobber install, identity-checked swap, no-follow lock |
+| `tests/test_fetch_assets.py` | Fixture tests run by the existing `unittest discover` CI step; the encoder tests need FFmpeg and FFprobe and are required (not skipped) in CI |
 
 `assets/` is **not** a Stow package and is not part of the seven-package home deployment.
 
@@ -49,15 +50,39 @@ assets/fetch-assets.sh --from ~/Pictures/Wallpapers/FoxDen --all    # + Medium/M
 assets/fetch-assets.sh --from ~/somewhere --dest ~/Pictures/Wallpapers/FoxDen
 ```
 
-Behaviour guarantees: every file is verified (size and SHA-256) in a private `.fetch-assets.*` directory inside the destination before an atomic `mv` replaces anything; re-running is idempotent (`UNCHANGED`); a differing existing regular file is **refused** unless `--force`, which first preserves it under a unique `NAME.replaced-<UTC>-<pid>[-n]` name (a hard link, or a no-clobber copy) that never overwrites an earlier backup, and does **not** replace the file if that backup cannot be made; symlinks, directories and other non-regular targets are always refused (the remaining selected assets still install); a failed or interrupted fetch leaves nothing behind. Installs are serialized with `flock` on `DEST/.fetch-assets.lock` (an empty file that is safe to keep), so concurrent runs install each asset once and make no spurious backups. The lock path is never followed through a symlink and never created through one: a symlinked or non-regular lock path is refused with a message (remove it and retry), and if the lock file is replaced while it is being acquired the open is repeated. The lock descriptor is not passed to `curl` or `cp`. `--only` takes literal comma-separated asset ids; it is never glob-expanded and a value containing a newline is rejected.
+### Safety guarantees and their limits
+
+**Verification.** Every file is checked for size and SHA-256 in a private `.fetch-assets.*` directory inside the destination before anything is installed. A failed or interrupted fetch leaves nothing behind. Re-running is idempotent (`UNCHANGED`).
+
+**Per asset, not all-or-nothing.** Each asset is installed or refused on its own. If one is refused (for example because it differs and `--force` was not given) the others still install, and the exit status is `1`. There is no rollback of the set as a whole.
+
+**Atomic no-clobber for missing files.** A destination that is missing when inspected is filled with `link(2)` (falling back to `renameat2` `RENAME_NOREPLACE`), which fails atomically if *anything* exists at that name, including a dangling symlink. A file or link that another process creates while the asset is being fetched is therefore kept and reported as `REFUSED`; it is never overwritten, with or without `--force`. If the filesystem supports neither operation the install fails instead of risking an overwrite.
+
+**Forced replacement.** A differing regular file is **refused** unless `--force`. With `--force`:
+
+1. the file's identity (device, inode, size, mtime) is recorded *before* the download;
+2. after the download the file must still be exactly that file, otherwise the asset is refused (`changed while the new file was being fetched`) and the file is left alone;
+3. the old file is preserved under a backup name `NAME.replaced-<UTC>-<pid>[-n]` that is reserved atomically (a hard link, so the backup *is* the replaced inode; or, without hard links, an exclusively created file that is copied and verified). A name that already exists is skipped and never modified or deleted, and only a file the installer itself created is ever removed;
+4. if no backup can be made, the file is **not** replaced;
+5. the new file is swapped in with `renameat2(RENAME_EXCHANGE)` after re-checking the identity; the displaced file is compared with the backup's identity and the swap is undone if it differs. Where the filesystem lacks `RENAME_EXCHANGE`, the identity is re-checked immediately before an ordinary rename.
+
+Symlinks, directories and other non-regular targets are always refused.
+
+**Trusted destination directory.** The supported model is a destination directory you own and control, and a lock pathname that stays put. The installer is not a defence against an arbitrary process running as you that rewrites the directory at will. Residual same-user races: on filesystems without `RENAME_EXCHANGE` a change in the microseconds between the final identity check and the rename can still be overwritten (the backup then preserves the file that was inspected, not the one that appeared); and a third change made between a swap and its rollback is not recoverable. The legacy-name symlink step uses `ln -s` and likewise never replaces an existing path.
+
+**Locking.** Cooperating installers are serialized with `flock` on `DEST/.fetch-assets.lock` (an empty file that is safe to keep), so concurrent runs install each asset once and make no spurious backups. A small helper opens the lock path with `O_NOFOLLOW|O_NONBLOCK` and requires a regular file, so a symlink, FIFO, directory or device there is refused with a message (remove it and retry) instead of being followed or blocking; the wait for the lock itself is bounded by `FOX_DEN_LOCK_TIMEOUT` (default 300 seconds). The lock follows a file replaced while it was being waited for, but the lock is advisory and only serializes copies of this script: it does not stop other programs from changing the destination, which is why the no-clobber and identity checks above exist. Replacing the lock file while several installers are running is outside the supported model. The lock is held by the helper process, ends when the installer exits (even after `SIGKILL`) and is not passed to `curl` or `cp`.
+
+`--only` takes literal comma-separated asset ids; it is never glob-expanded and a value containing a newline is rejected.
 
 Exit codes: `0` ok, `1` check failed or an asset failed or was refused, `2` usage, unsafe manifest or unsafe destination, `3` assets unavailable because the manifest is unpublished.
 
-`--base-url https://.../` downloads `<url>/<release_asset>` with `curl` and applies the same verification. Transport is **HTTPS only**: a published manifest must use an `https://` `base_url`, `curl` runs with `--proto =https --proto-redir =https` (so redirects cannot leave HTTPS), and no environment variable or option enables `file://` or `http://`. The unit tests use a stand-in `curl` and a synthetic `https://fixture.invalid/...` URL. Do not point `--base-url` at a source you do not trust to be the intended release.
+`--base-url https://.../` downloads `<url>/<release_asset>` with `curl` and applies the same verification. Transport is **HTTPS only**: a published manifest must use an `https://` `base_url`, `curl` runs with `-q` as its first argument (so `~/.curlrc` or `$CURL_HOME` can never switch off certificate checks or add a proxy) and with `--proto =https --proto-redir =https` (so redirects cannot leave HTTPS); normal certificate verification stays on, and no environment variable or option enables `file://` or `http://`. The unit tests use a stand-in `curl` and a synthetic `https://fixture.invalid/...` URL. Do not point `--base-url` at a source you do not trust to be the intended release.
 
 ## Optional silent 1080p desktop encode
 
-`assets/encode-desktop.sh` makes a new audio-free H.264 file sized for a 1920×1080 panel (the Max source is 2560×1440 with an AAC track, which mpvpaper ignores). It reads the Max asset, writes `foxden-desktop-max-1080p.mp4` beside it and probes the result before an atomic move. Scaling covers the target size and **center-crops** any excess, so a source that is not 16:9 loses its edges. The output is protected: it is refused if it is a symlink, a directory or other non-regular file, the input, a system path, any manifest filename or legacy alias (by name, or by hard-link identity), and an existing derived file is replaced only with `--force`. Sizes must be even. Originals are never modified.
+`assets/encode-desktop.sh` makes a new audio-free H.264 file sized for a 1920×1080 panel (the Max source is 2560×1440 with an AAC track, which mpvpaper ignores). It reads the Max asset, writes `foxden-desktop-max-1080p.mp4` beside it and probes the result before installing it. Scaling covers the target size and **center-crops** any excess, so a source that is not 16:9 loses its edges. The output is protected: it is refused if it is a symlink, a directory or other non-regular file, the input, a system path, any manifest filename or legacy alias (by name, or by hard-link identity), and an existing derived file is replaced only with `--force`. Sizes must be even. Originals are never modified.
+
+The destination is checked before encoding and again just before installation, because an encode can take a while. Without `--force` the result is installed with an atomic no-clobber operation, so an output that another process created in the meantime is kept and the run fails with status `2` (no `Wrote` line). With `--force` the destination is revalidated (symlink, non-regular file, input and protected-asset aliases) and replaced only if it is still the file that was validated; otherwise the run fails with status `2` and leaves it alone. With `--force`, a regular derived file that appeared during the encode is replaced like any other. The same trusted-directory assumption and residual same-user race limits as the installer apply.
 
 ```bash
 assets/encode-desktop.sh                         # defaults

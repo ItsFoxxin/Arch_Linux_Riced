@@ -4,12 +4,24 @@
 # Produces a new, audio-free H.264 file sized for a 1920x1080 panel. The input
 # is only read; the output must be a different path and an existing output is
 # never overwritten unless --force is given. The result is written to a
-# temporary file and moved into place atomically after it is probed.
+# temporary file and installed after it is probed.
 #
 # Output protection: the output must be a new or existing regular file that is
 # not a symlink, not a manifest asset or legacy alias (by name or by identity),
 # and not the input. --force replaces only such a derived file. Scaling covers
 # the target and CENTER-CROPS any excess, so a non-16:9 source loses its edges.
+#
+# The destination is checked before encoding AND again immediately before
+# installation, because the encode can take a long time:
+#   * without --force the result is installed with an atomic no-clobber
+#     operation (fsop.py noclobber), so an output another process created in
+#     the meantime is kept and the run fails with status 2;
+#   * with --force the destination is revalidated and then swapped out only if it
+#     is still the file that was validated (fsop.py swap); a symlink, directory or
+#     protected-asset alias that appeared meanwhile is refused.
+# Supported model: a trusted, user-controlled output directory. A same-user
+# process rewriting that directory at will is out of scope; a microsecond window
+# remains on filesystems without renameat2 EXCHANGE.
 set -Eeuo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -83,21 +95,30 @@ case "$out_dir" in
 esac
 
 protected="$(python3 -I "$script_dir/manifest_tool.py" names "$manifest")" || die "cannot read the asset manifest"
-[[ "$output" != "$input" ]] || die "output must differ from input (originals are preserved)"
-[[ ! -L "$output" ]] || die "refusing symlink output: $output"
-if [[ -e "$output" ]]; then
-    [[ -f "$output" ]] || die "refusing non-regular output: $output"
-    [[ ! "$output" -ef "$input" ]] || die "output is the same file as the input"
-fi
-while IFS= read -r name; do
-    [[ -n "$name" ]] || continue
-    [[ "$out_name" != "$name" ]] || die "refusing to write over manifest asset name: $name"
+fsop() { python3 -I "$script_dir/fsop.py" "$@"; }
+
+# Refuse a destination that is unsafe to create or replace. Run before encoding
+# and again right before installing.
+check_output() {
+    [[ "$output" != "$input" ]] || die "output must differ from input (originals are preserved)"
+    [[ ! -L "$output" ]] || die "refusing symlink output: $output"
     if [[ -e "$output" ]]; then
-        for where in "$out_dir" "$(dirname -- "$input")" "$dir"; do
-            [[ ! -e "$where/$name" || ! "$output" -ef "$where/$name" ]] || die "output is the same file as asset $name"
-        done
+        [[ -f "$output" ]] || die "refusing non-regular output: $output"
+        [[ ! "$output" -ef "$input" ]] || die "output is the same file as the input"
     fi
-done <<<"$protected"
+    local name where
+    while IFS= read -r name; do
+        [[ -n "$name" ]] || continue
+        [[ "$out_name" != "$name" ]] || die "refusing to write over manifest asset name: $name"
+        if [[ -e "$output" ]]; then
+            for where in "$out_dir" "$(dirname -- "$input")" "$dir"; do
+                [[ ! -e "$where/$name" || ! "$output" -ef "$where/$name" ]] || die "output is the same file as asset $name"
+            done
+        fi
+    done <<<"$protected"
+}
+
+check_output
 if [[ -e "$output" ]] && ((! force)); then
     die "output exists: $output (use --force to replace)"
 fi
@@ -124,6 +145,27 @@ if [[ -n "$(ffprobe -v error -select_streams a -show_entries stream=index -of cs
 fi
 
 chmod 0644 -- "$tmp"
-mv -fT -- "$tmp" "$output"
+
+# Install. The destination may have changed during the encode, so it is checked
+# again and then written to atomically.
+# The identity is recorded BEFORE validation, so whatever is validated is exactly
+# what swap will replace; anything else makes swap refuse.
+expected=""
+if ((force)); then expected="$(fsop ident "$output" 2>/dev/null || true)"; fi
+check_output
+rc=0
+if [[ -n "$expected" ]]; then
+    fsop swap "$tmp" "$output" "$expected" || rc=$?
+    # swap leaves the replaced file at $tmp; the EXIT trap removes it.
+else
+    fsop noclobber "$tmp" "$output" || rc=$?
+fi
+case "$rc" in
+    0) ;;
+    17) die "output appeared while encoding and was left untouched: $output (use --force to replace a derived file)" ;;
+    4)  die "output changed while it was being replaced; left untouched: $output" ;;
+    *)  die "could not install $output" ;;
+esac
 trap - EXIT
+rm -f -- "$tmp" 2>/dev/null || true
 printf 'Wrote %s (%s bytes)\n' "$output" "$(stat -c %s -- "$output")"

@@ -169,6 +169,12 @@ Arch_Linux_Riced/
 ├── .github/
 │   ├── dependabot.yml
 │   └── workflows/ci.yml
+├── assets/                               # Not a Stow package (see docs/ANIMATED_ASSETS.md)
+│   ├── encode-desktop.sh
+│   ├── fetch-assets.sh
+│   ├── fsop.py
+│   ├── manifest.toml
+│   └── manifest_tool.py
 ├── bash/                                 # Stow
 │   ├── .bash_profile
 │   └── .bashrc
@@ -176,6 +182,7 @@ Arch_Linux_Riced/
 │   ├── stow_smoke.py
 │   └── validate.py
 ├── docs/
+│   ├── ANIMATED_ASSETS.md
 │   ├── ANIMATED_HYPRLOCK_PREVIEW.md
 │   ├── DESKTOP_CONFIGURATION.md
 │   ├── GREETER_WALLPAPER_RECOVERY.md
@@ -218,6 +225,7 @@ Arch_Linux_Riced/
 ├── systemd/                              # Separate optional user service
 │   └── .config/systemd/user/proton-pass-ssh-agent.service
 ├── tests/
+│   ├── test_fetch_assets.py
 │   ├── test_network_sparkline.py
 │   └── test_regreet_theme.py
 ├── waybar/                               # Stow
