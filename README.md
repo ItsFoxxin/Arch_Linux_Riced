@@ -20,6 +20,7 @@ The visual identity, **Fox Den Midnight (DenKit v0.1)**, uses soft coral, mint, 
 | [GNU Stow deployment and rollback](docs/STOW_DEPLOYMENT_RECOVERY.md) | Seven-package deployment, backup, conflict handling and recovery |
 | [Desktop configuration](docs/DESKTOP_CONFIGURATION.md) | Hyprland Lua, autostart, shortcuts, Waybar, Rofi, Kitty, shell and media |
 | [Greeter, wallpaper and service recovery](docs/GREETER_WALLPAPER_RECOVERY.md) | Static lock, local media, ReGreet/PAM, TTY recovery and optional SSH agent |
+| [Animated wallpaper lifecycle](docs/ANIMATED_WALLPAPER_LIFECYCLE.md) | Supervised single-instance desktop wallpaper with static fallback, bounded restarts and monitor detection |
 | [Animated Hyprlock preview](docs/ANIMATED_HYPRLOCK_PREVIEW.md) | Isolated, non-production animation test and xray cleanup precautions |
 | [CI and manual runtime verification](docs/VALIDATION_RUNTIME_CHECKLIST.md) | Automated checks versus owner-executed workstation acceptance |
 

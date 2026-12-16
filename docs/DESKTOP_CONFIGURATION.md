@@ -9,7 +9,7 @@ Source: `hypr/.config/hypr/hyprland.lua`, with `require("foxden/autostart")` at 
 - Lua config uses `hl.monitor`, `hl.config`, `hl.bind`, `hl.window_rule`, `hl.on` and other `hl.*` APIs. Parsing successfully with a standalone Lua compiler **does not prove** the installed Hyprland build implements these APIs.
 - Monitor rule prefers the available mode and automatic scale/position. Input keyboard layout is `us` and a three-finger horizontal gesture switches workspace.
 - DenKit colors are defined in a local Lua `midnight` table; the active border is mint and inactive border slate. Dwindle, blur, shadows, curves and animations are configured here.
-- Session start attempts `waybar`, `swaync`, `hyprpaper`, `fcitx5 -d`, `systemctl --user start hyprpolkitagent.service` and `mpvpaper` using the *local* wallpaper on `eDP-1`. This is an **attempt to start** these programs, not a check of their success. Reconcile the static Hyprpaper rule and animated mpvpaper layer on the target display.
+- Session start attempts `waybar`, `swaync`, `fcitx5 -d`, `systemctl --user start hyprpolkitagent.service` and the supervised wallpaper script `foxden-wallpaper.sh`. This is an **attempt to start** these programs, not a check of their success. The wallpaper script starts the static Hyprpaper fallback first, then one `mpvpaper` per detected output with the *local* animation; see [animated wallpaper lifecycle](ANIMATED_WALLPAPER_LIFECYCLE.md).
 - TTY1 startup lives in `bash/.bash_profile`: it calls `start-hyprland` only when `tty` is `/dev/tty1`, no Wayland/X11 or SSH session is already present, and the executable exists. Review before replacing a login-shell profile.
 
 ### Source-verified key bindings

@@ -5,8 +5,9 @@ hl.on("hyprland.start",
 function()
 	hl.exec_cmd("waybar")
 	hl.exec_cmd("swaync")
-	hl.exec_cmd("hyprpaper")
 	hl.exec_cmd("fcitx5 -d")
 	hl.exec_cmd("systemctl --user start hyprpolkitagent.service")
-	hl.exec_cmd('mpvpaper --fork --auto-stop --auto-mode FULL -o "no-audio --loop-file=inf" eDP-1 "$HOME/Pictures/Wallpapers/FoxDen/foxden_max_animation_wallpaper"')
+	-- Supervised wallpaper: static Hyprpaper fallback first, then one mpvpaper per output.
+	-- Single instance; resolves local assets and monitors at start (see docs/ANIMATED_WALLPAPER_LIFECYCLE.md).
+	hl.exec_cmd("$HOME/.config/hypr/scripts/foxden-wallpaper.sh")
 end)
