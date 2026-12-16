@@ -1,0 +1,304 @@
+#!/usr/bin/env bash
+# Fox Den Midnight — verified animated asset installer.
+#
+# Installs the media listed in assets/manifest.toml into a per-user directory.
+# Every file is checksum-verified in a private temporary directory BEFORE it
+# replaces anything, and is then moved into place atomically. The script never
+# uses sudo, never writes to system directories and never deletes originals.
+#
+# Exit status: 0 success | 1 check failed or some assets failed
+#              2 usage, unsafe manifest or unsafe destination
+#              3 nothing could be fetched because assets are unpublished
+set -Eeuo pipefail
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+manifest="$script_dir/manifest.toml"
+dest="${FOX_DEN_ASSET_DIR:-$HOME/Pictures/Wallpapers/FoxDen}"
+mode="install"
+from_dir=""
+base_url_override=""
+only=""
+select_all=0
+force=0
+legacy_links=1
+strict=0
+verify_print=0
+print_id=""
+
+usage() {
+    cat <<'USAGE'
+Usage: assets/fetch-assets.sh [options]
+
+Modes (default: install the default asset set):
+  --check               Verify only. Writes nothing, uses no network.
+  --list                Show manifest assets and their selection.
+  --print-path ID       Print the resolved path of one asset (add --verify to
+                        also check its checksum). Exit 1 if it is absent.
+
+Options:
+  --dest DIR            Destination (default: $FOX_DEN_ASSET_DIR or
+                        ~/Pictures/Wallpapers/FoxDen)
+  --from DIR            Import from local files (role or legacy filenames).
+                        Sources are only read, never modified or moved.
+  --only ID[,ID...]     Select specific assets instead of the default set
+  --all                 Select every asset, including optional variants
+  --force               Replace a differing destination file (the old file is
+                        kept as NAME.replaced-YYYYmmddHHMMSS)
+  --no-legacy           Do not create legacy-name compatibility symlinks
+  --strict              With --check, require role filenames (not legacy only)
+  --manifest FILE       Use another manifest (default: assets/manifest.toml)
+  --base-url URL        Download from URL/<release_asset> (https:// or file://)
+  -h, --help            Show this help
+
+While the manifest says "unpublished" there is no remote source: use --from.
+USAGE
+}
+
+die() { printf 'fetch-assets: %s\n' "$*" >&2; exit 2; }
+
+while (($#)); do
+    case "$1" in
+        --check) mode="check" ;;
+        --list) mode="list" ;;
+        --print-path) mode="print"; shift; (($#)) || die "--print-path needs an asset id"; print_id="$1" ;;
+        --verify) verify_print=1 ;;
+        --dest) shift; (($#)) || die "--dest needs a directory"; dest="$1" ;;
+        --from) shift; (($#)) || die "--from needs a directory"; from_dir="$1" ;;
+        --only) shift; (($#)) || die "--only needs ids"; only="$1" ;;
+        --all) select_all=1 ;;
+        --force) force=1 ;;
+        --no-legacy) legacy_links=0 ;;
+        --strict) strict=1 ;;
+        --manifest) shift; (($#)) || die "--manifest needs a file"; manifest="$1" ;;
+        --base-url) shift; (($#)) || die "--base-url needs a URL"; base_url_override="$1" ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; die "unknown option: $1" ;;
+    esac
+    shift
+done
+
+for tool in python3 sha256sum; do
+    command -v "$tool" >/dev/null 2>&1 || die "missing required command: $tool"
+done
+
+# ---- destination safety ------------------------------------------------------
+[[ -n "$dest" ]] || die "empty destination"
+dest="$(realpath -m -- "$dest")"
+if [[ "$mode" == "install" ]]; then
+    ((EUID != 0)) || die "refusing to run as root; assets are per-user files"
+    case "$dest" in
+        /|/usr|/usr/*|/etc|/etc/*|/boot|/boot/*|/opt|/opt/*|/var|/var/*|/bin|/bin/*|/sbin|/sbin/*|\
+        /lib|/lib/*|/lib64|/lib64/*|/sys|/sys/*|/proc|/proc/*|/dev|/dev/*|/root|/root/*)
+            die "refusing system destination: $dest (no sudo or system writes)" ;;
+    esac
+fi
+
+# ---- manifest ----------------------------------------------------------------
+manifest_tsv="$(python3 -I "$script_dir/manifest_tool.py" tsv "$manifest")" || exit 2
+
+dist_state="unpublished"
+dist_base=""
+declare -a ids=() names=() legacies=() sizes=() shas=() rels=() defaults=()
+while IFS=$'\t' read -r tag f1 f2 f3 f4 f5 f6 f7; do
+    case "$tag" in
+        D) dist_state="$f1"; dist_base="${f2:-}" ;;
+        A) ids+=("$f1"); names+=("$f2"); legacies+=("$f3"); sizes+=("$f4")
+           shas+=("$f5"); rels+=("$f6"); defaults+=("$f7") ;;
+    esac
+done <<<"$manifest_tsv"
+
+if [[ -n "$base_url_override" ]]; then
+    case "$base_url_override" in
+        https://*|file://*) ;;
+        *) die "--base-url must start with https:// or file://" ;;
+    esac
+    dist_state="published"
+    dist_base="$base_url_override"
+fi
+
+# ---- selection ---------------------------------------------------------------
+selected() { # index
+    local i="$1" id
+    if [[ -n "$only" ]]; then
+        for id in ${only//,/ }; do [[ "$id" == "${ids[i]}" ]] && return 0; done
+        return 1
+    fi
+    ((select_all)) && return 0
+    [[ "${defaults[i]}" == "1" ]]
+}
+
+if [[ -n "$only" ]]; then
+    for want in ${only//,/ }; do
+        found=0
+        for id in "${ids[@]}"; do [[ "$id" == "$want" ]] && found=1; done
+        ((found)) || die "unknown asset id: $want"
+    done
+fi
+
+hash_of() { sha256sum -- "$1" | cut -d' ' -f1; }
+size_of() { stat -c %s -- "$1"; }
+
+# True when file $1 is a regular file matching size $2 and checksum $3.
+file_ok() {
+    [[ -f "$1" && ! -L "$1" ]] || return 1
+    [[ "$(size_of "$1")" == "$2" ]] || return 1
+    [[ "$(hash_of "$1")" == "$3" ]]
+}
+
+# ---- read-only modes ---------------------------------------------------------
+if [[ "$mode" == "list" ]]; then
+    printf 'distribution: %s\n' "$dist_state"
+    for i in "${!ids[@]}"; do
+        mark=" "; selected "$i" && mark="*"
+        printf '%s %-16s %-30s %10s  %s\n' "$mark" "${ids[i]}" "${names[i]}" "${sizes[i]}" "${shas[i]}"
+    done
+    printf '(* = selected by the current options)\n'
+    exit 0
+fi
+
+if [[ "$mode" == "print" ]]; then
+    for i in "${!ids[@]}"; do
+        [[ "${ids[i]}" == "$print_id" ]] || continue
+        for candidate in "$dest/${names[i]}" "${legacies[i]/#-/}"; do
+            [[ -n "$candidate" ]] || continue
+            [[ "$candidate" == /* ]] || candidate="$dest/$candidate"
+            if [[ -f "$candidate" ]]; then
+                if ((verify_print)) && ! file_ok "$(realpath -- "$candidate")" "${sizes[i]}" "${shas[i]}"; then
+                    printf 'fetch-assets: %s failed verification\n' "$candidate" >&2
+                    exit 1
+                fi
+                printf '%s\n' "$candidate"
+                exit 0
+            fi
+        done
+        printf 'fetch-assets: %s is not installed in %s\n' "$print_id" "$dest" >&2
+        exit 1
+    done
+    die "unknown asset id: $print_id"
+fi
+
+# ---- check-only --------------------------------------------------------------
+failures=0
+if [[ "$mode" == "check" ]]; then
+    for i in "${!ids[@]}"; do
+        selected "$i" || continue
+        target="$dest/${names[i]}"; legacy="${legacies[i]}"
+        if file_ok "$target" "${sizes[i]}" "${shas[i]}"; then
+            printf 'OK        %s\n' "${names[i]}"
+        elif [[ -e "$target" || -L "$target" ]]; then
+            printf 'DIFFERS   %s (present but size/checksum do not match)\n' "${names[i]}"; ((++failures))
+        elif [[ "$legacy" != "-" ]] && file_ok "$dest/$legacy" "${sizes[i]}" "${shas[i]}"; then
+            if ((strict)); then
+                printf 'LEGACY    %s only under legacy name %s\n' "${names[i]}" "$legacy"; ((++failures))
+            else
+                printf 'OK-LEGACY %s (verified under legacy name %s)\n' "${names[i]}" "$legacy"
+            fi
+        else
+            printf 'MISSING   %s\n' "${names[i]}"; ((++failures))
+        fi
+    done
+    ((failures == 0)) || { printf 'fetch-assets: check failed for %d asset(s)\n' "$failures" >&2; exit 1; }
+    exit 0
+fi
+
+# ---- install -----------------------------------------------------------------
+[[ -d "$dest" ]] || mkdir -p -- "$dest"
+[[ -w "$dest" ]] || die "destination is not writable: $dest"
+work="$(mktemp -d -- "$dest/.fetch-assets.XXXXXX")"
+cleanup() { rm -rf -- "$work"; }
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+unavailable=0
+changed=0
+
+# Stage a verified copy of asset $1 at "$work/<name>". Returns 0 when staged,
+# 1 on failure (reported), 3 when no source exists at all.
+stage() {
+    local i="$1" src="" url out
+    out="$work/${names[i]}.part"
+    if [[ -n "$from_dir" ]]; then
+        [[ -f "$from_dir/${names[i]}" ]] && src="$from_dir/${names[i]}"
+        [[ -z "$src" && "${legacies[i]}" != "-" && -f "$from_dir/${legacies[i]}" ]] && src="$from_dir/${legacies[i]}"
+    fi
+    if [[ -n "$src" ]]; then
+        cp -- "$src" "$out" || { printf 'FAILED    %s (cannot read %s)\n' "${names[i]}" "$src" >&2; return 1; }
+    elif [[ "$dist_state" == "published" ]]; then
+        command -v curl >/dev/null 2>&1 || { printf 'FAILED    %s (curl not found)\n' "${names[i]}" >&2; return 1; }
+        url="${dist_base%/}/${rels[i]}"
+        if ! curl --fail --silent --show-error --location \
+                --proto '=https,file' --proto-redir '=https' \
+                --connect-timeout 15 --max-time 900 --max-filesize "${sizes[i]}" \
+                --output "$out" -- "$url"; then
+            printf 'FAILED    %s (download failed or interrupted; nothing installed)\n' "${names[i]}" >&2
+            return 1
+        fi
+    else
+        printf 'UNAVAILABLE %s (assets are unpublished; use --from DIR)\n' "${names[i]}" >&2
+        return 3
+    fi
+    if [[ "$(size_of "$out")" != "${sizes[i]}" ]]; then
+        printf 'FAILED    %s (size %s, expected %s; rejected)\n' "${names[i]}" "$(size_of "$out")" "${sizes[i]}" >&2
+        return 1
+    fi
+    if [[ "$(hash_of "$out")" != "${shas[i]}" ]]; then
+        printf 'FAILED    %s (checksum mismatch; rejected)\n' "${names[i]}" >&2
+        return 1
+    fi
+    return 0
+}
+
+link_legacy() { # index
+    local i="$1" link
+    link="$dest/${legacies[i]}"
+    ((legacy_links)) && [[ "${legacies[i]}" != "-" ]] || return 0
+    if [[ -L "$link" ]]; then
+        [[ "$(readlink -- "$link")" == "${names[i]}" ]] && return 0
+        printf 'NOTE      legacy name %s is another symlink; left unchanged\n' "${legacies[i]}"
+    elif [[ -e "$link" ]]; then
+        printf 'NOTE      legacy file %s kept as-is (original preserved)\n' "${legacies[i]}"
+    else
+        ln -s -- "${names[i]}" "$link" && printf 'LINKED    %s -> %s\n' "${legacies[i]}" "${names[i]}"
+    fi
+}
+
+for i in "${!ids[@]}"; do
+    selected "$i" || continue
+    target="$dest/${names[i]}"
+    if file_ok "$target" "${sizes[i]}" "${shas[i]}"; then
+        printf 'UNCHANGED %s\n' "${names[i]}"
+        link_legacy "$i"
+        continue
+    fi
+    if [[ -e "$target" || -L "$target" ]] && ((! force)); then
+        printf 'REFUSED   %s exists but differs; keeping it (use --force to replace)\n' "${names[i]}" >&2
+        ((++failures)); continue
+    fi
+    rc=0; stage "$i" || rc=$?
+    case "$rc" in
+        0) ;;
+        3) ((++unavailable)); continue ;;
+        *) ((++failures)); continue ;;
+    esac
+    chmod 0644 -- "$work/${names[i]}.part"
+    if [[ -e "$target" || -L "$target" ]]; then
+        backup="$target.replaced-$(date +%Y%m%d%H%M%S)"
+        cp -p -- "$target" "$backup"
+        printf 'BACKUP    %s\n' "$backup"
+    fi
+    mv -f -- "$work/${names[i]}.part" "$target"
+    printf 'INSTALLED %s\n' "${names[i]}"
+    ((++changed))
+    link_legacy "$i"
+done
+
+if ((failures > 0)); then
+    printf 'fetch-assets: %d asset(s) failed or were refused\n' "$failures" >&2
+    exit 1
+fi
+if ((unavailable > 0)); then
+    printf 'fetch-assets: %d asset(s) unavailable; manifest state is "%s"\n' "$unavailable" "$dist_state" >&2
+    exit 3
+fi
+printf 'fetch-assets: done (%d installed)\n' "$changed"

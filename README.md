@@ -21,6 +21,7 @@ The visual identity, **Fox Den Midnight (DenKit v0.1)**, uses soft coral, mint, 
 | [Desktop configuration](docs/DESKTOP_CONFIGURATION.md) | Hyprland Lua, autostart, shortcuts, Waybar, Rofi, Kitty, shell and media |
 | [Greeter, wallpaper and service recovery](docs/GREETER_WALLPAPER_RECOVERY.md) | Static lock, local media, ReGreet/PAM, TTY recovery and optional SSH agent |
 | [Animated Hyprlock preview](docs/ANIMATED_HYPRLOCK_PREVIEW.md) | Isolated, non-production animation test and xray cleanup precautions |
+| [Animated background assets](docs/ANIMATED_ASSETS.md) | Source-only manifest, verified local import, optional 1080p encode and asset-path interface; assets are unpublished |
 | [CI and manual runtime verification](docs/VALIDATION_RUNTIME_CHECKLIST.md) | Automated checks versus owner-executed workstation acceptance |
 
 **Deployment boundary:** Nothing in the repository automatically installs dependencies, applies Stow links, activates ReGreet, enables the optional SSH-agent service or verifies a live Arch session.

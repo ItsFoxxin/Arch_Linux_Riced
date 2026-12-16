@@ -1,0 +1,129 @@
+# Fox Den Midnight animated asset manifest (source only; no media is tracked).
+#
+# Distribution is deliberately UNPUBLISHED: no release exists, so no download
+# URL is recorded. Until the owner approves publication and redistribution
+# rights, assets are imported from local files with
+#   assets/fetch-assets.sh --from <directory>
+# Changing `state` to "published" requires a real `base_url` and a release
+# whose files match the sizes and SHA-256 values below.
+
+schema_version = 1
+asset_set_version = "1"
+
+[distribution]
+state = "unpublished"            # "unpublished" | "published"
+method = "github-release"
+base_url = ""                    # https://... prefix; asset URL = base_url/release_asset
+proposed_tag = "assets-v1"       # proposal only; no tag exists
+redistribution_rights = "unreviewed"
+
+[[asset]]
+id = "desktop-max"
+role = "desktop"
+variant = "max"
+default = true
+filename = "foxden-desktop-max.mp4"
+legacy_filename = "foxden_max_animation_wallpaper"
+release_asset = "foxden-desktop-max.mp4"
+kind = "video"
+size = 3912557
+sha256 = "972d3b34ecd72396654562a8e51667b8d28556b32e95b880bf681088e79512c0"
+codec = "h264"
+width = 2560
+height = 1440
+fps = 24
+duration_seconds = 5.166667
+has_audio = true
+description = "Animated desktop wallpaper, default (Max)."
+
+[[asset]]
+id = "desktop-medium"
+role = "desktop"
+variant = "medium"
+default = false
+filename = "foxden-desktop-medium.mp4"
+legacy_filename = "foxden_medium_animation_wallpaper"
+release_asset = "foxden-desktop-medium.mp4"
+kind = "video"
+size = 2588287
+sha256 = "9c85b92c5bdfa830b18b409386f93eba9a09c62272dbb40e64c45d6f4ae21eee"
+codec = "h264"
+width = 2560
+height = 1440
+fps = 24
+duration_seconds = 5.166667
+has_audio = true
+description = "Animated desktop wallpaper, optional Medium variant."
+
+[[asset]]
+id = "desktop-minimal"
+role = "desktop"
+variant = "minimal"
+default = false
+filename = "foxden-desktop-minimal.mp4"
+legacy_filename = "foxden_minimal_animation_wallpaper"
+release_asset = "foxden-desktop-minimal.mp4"
+kind = "video"
+size = 2890214
+sha256 = "8ada287b45f4184c036ffdcb2911b03a3477ca1983d69c0a7664a0613d2efabb"
+codec = "h264"
+width = 2560
+height = 1440
+fps = 24
+duration_seconds = 5.166667
+has_audio = true
+description = "Animated desktop wallpaper, optional Minimal variant."
+
+[[asset]]
+id = "desktop-static"
+role = "desktop-static"
+variant = "static"
+default = true
+filename = "foxden-desktop-static.png"
+legacy_filename = "foxden_static_wallpaper"
+release_asset = "foxden-desktop-static.png"
+kind = "image"
+size = 2162304
+sha256 = "7aaaaee1f5ceb77dad262f26954d6b6a7cbc41192d61ab42c46bea6c309be5e1"
+codec = "png"
+width = 1672
+height = 941
+description = "Static Hyprpaper fallback image."
+
+[[asset]]
+id = "lock-animated"
+role = "lock"
+variant = "animated"
+default = true
+filename = "foxden-lock-animated.mp4"
+legacy_filename = "foxden_hyprlock_animated.mp4"
+release_asset = "foxden-lock-animated.mp4"
+kind = "video"
+size = 2483144
+sha256 = "e396cd418af541ab68811e7cedefa864d208d645db597853e6ded965c44bf5cb"
+codec = "h264"
+width = 1920
+height = 1080
+fps = 24
+duration_seconds = 4.666667
+has_audio = false
+description = "Animated Hyprlock preview video (distinct from desktop and login)."
+
+[[asset]]
+id = "login-source"
+role = "login-source"
+variant = "original"
+default = true
+filename = "foxden-login-source.mp4"
+legacy_filename = "foxden_login_animated.mp4"
+release_asset = "foxden-login-source.mp4"
+kind = "video"
+size = 2813075
+sha256 = "53d068fa69e8b0fc692881b0c0964618799d1ca5a6e7fde8aa94111a3df322c0"
+codec = "h264"
+width = 2944
+height = 1248
+fps = 24
+duration_seconds = 5.166667
+has_audio = true
+description = "Original login animation; input to greetd/process-login-video.sh."
