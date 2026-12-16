@@ -8,6 +8,7 @@ These documents describe **tracked configuration on `dev`**, with an explicit di
 | [Stow deployment and recovery](STOW_DEPLOYMENT_RECOVERY.md) | Seven-package map; home-directory preflight; conflicts; backups; rollback |
 | [Desktop configuration](DESKTOP_CONFIGURATION.md) | Hyprland Lua/autostart/keybinds; Waybar/Rofi/Quick Controls; capture; Kitty/Bash/Starship; SwayNC/Spotify |
 | [Greeter, wallpaper and optional service recovery](GREETER_WALLPAPER_RECOVERY.md) | Static Hyprlock, local-only media; ReGreet processing/demo/fallback/TTY recovery; optional Proton Pass SSH agent |
+| [Animated wallpaper lifecycle](ANIMATED_WALLPAPER_LIFECYCLE.md) | Single-instance supervised desktop wallpaper: ordering, failure handling, monitors, asset resolution, manual verification and rollback |
 | [Animated Hyprlock preview](ANIMATED_HYPRLOCK_PREVIEW.md) | Current `dev` preview, no obsolete feature branch; single-monitor/xray safety; cleanup |
 | [CI vs live runtime verification](VALIDATION_RUNTIME_CHECKLIST.md) | Existing CI capabilities, local static commands and owner-only acceptance checklist |
 

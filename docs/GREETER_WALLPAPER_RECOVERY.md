@@ -9,7 +9,7 @@
 | Static session lock (normal) | `hypr/.config/hypr/hyprlock.conf`; tracked PNGs in `hypr/.config/hypr/assets/hyprlock/` | Fox Den lock art, two clocks, password input | Stow-managed; uses PAM. Two absolute `/home/foxxin` image paths require host review |
 | Animated session-lock **preview** | `hyprlock-animated.conf`, `scripts/foxden-lock-animated-test.sh` | Local `foxden_hyprlock_animated.mp4` under an overlay with temporarily enabled session-lock xray | **Not** default; single `eDP-1` only; follows [preview safety guide](ANIMATED_HYPRLOCK_PREVIEW.md) |
 | Login screen before session | `greetd/regreet.toml`, `regreet-static.toml`, `regreet.css` | User-supplied Hailuo login animation / matching JPG | System-managed **outside Stow**; greetd/PAM remains authoritative |
-| Desktop wallpaper | `hypr/.config/hypr/hyprpaper.conf`; `foxden/autostart.lua` | Local static `foxden_static_wallpaper` and animated `foxden_max_animation_wallpaper` | `eDP-1` and local paths assumed; media not committed |
+| Desktop wallpaper | `hypr/.config/hypr/scripts/foxden-wallpaper.sh`; `foxden/autostart.lua` | Local static and animated wallpaper, resolved by role or legacy filename | Supervised, single instance, monitors detected; see [lifecycle guide](ANIMATED_WALLPAPER_LIFECYCLE.md); media not committed |
 
 **Do not confuse the login-video source and lock-preview source.** The default Hyprlock uses the tracked still artwork. `foxden-launcher.sh` calls normal `hyprlock` on Lock, not the animated test script.
 
@@ -19,8 +19,8 @@ The repository deliberately does not distribute the following files:
 
 | Expected local path | Reader / purpose |
 | --- | --- |
-| `~/Pictures/Wallpapers/FoxDen/foxden_static_wallpaper` | `hyprpaper.conf` uses an **absolute** path currently rooted at `/home/foxxin` |
-| `~/Pictures/Wallpapers/FoxDen/foxden_max_animation_wallpaper` | `autostart.lua` passes it to `mpvpaper` for `eDP-1` |
+| `~/Pictures/Wallpapers/FoxDen/foxden_static_wallpaper` | Static fallback image, passed to Hyprpaper by `foxden-wallpaper.sh` (the tracked `hyprpaper.conf` is no longer used by autostart) |
+| `~/Pictures/Wallpapers/FoxDen/foxden_max_animation_wallpaper` | Default animated desktop video, run by `foxden-wallpaper.sh` on each detected output |
 | `~/Pictures/Wallpapers/FoxDen/foxden_hyprlock_animated.mp4` | Animated lock preview launcher; not used for production lock |
 | `~/Pictures/Wallpapers/FoxDen/foxden_login_animated.mp4` | Original **login** animation input |
 | `~/Pictures/Wallpapers/FoxDen/foxden_login_processed.mp4` | Processed login video output |
