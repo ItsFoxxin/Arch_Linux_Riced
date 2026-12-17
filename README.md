@@ -21,6 +21,7 @@ The visual identity, **Fox Den Midnight (DenKit v0.1)**, uses soft coral, mint, 
 | [Desktop configuration](docs/DESKTOP_CONFIGURATION.md) | Hyprland Lua, autostart, shortcuts, Waybar, Rofi, Kitty, shell and media |
 | [Greeter, wallpaper and service recovery](docs/GREETER_WALLPAPER_RECOVERY.md) | Static lock, local media, ReGreet/PAM, TTY recovery and optional SSH agent |
 | [Animated Hyprlock preview](docs/ANIMATED_HYPRLOCK_PREVIEW.md) | Isolated, non-production animation test and xray cleanup precautions |
+| [Animated background assets](docs/ANIMATED_ASSETS.md) | Source-only manifest, verified local import, optional 1080p encode and asset-path interface; assets are unpublished |
 | [CI and manual runtime verification](docs/VALIDATION_RUNTIME_CHECKLIST.md) | Automated checks versus owner-executed workstation acceptance |
 
 **Deployment boundary:** Nothing in the repository automatically installs dependencies, applies Stow links, activates ReGreet, enables the optional SSH-agent service or verifies a live Arch session.
@@ -168,6 +169,12 @@ Arch_Linux_Riced/
 ├── .github/
 │   ├── dependabot.yml
 │   └── workflows/ci.yml
+├── assets/                               # Not a Stow package (see docs/ANIMATED_ASSETS.md)
+│   ├── encode-desktop.sh
+│   ├── fetch-assets.sh
+│   ├── fsop.py
+│   ├── manifest.toml
+│   └── manifest_tool.py
 ├── bash/                                 # Stow
 │   ├── .bash_profile
 │   └── .bashrc
@@ -175,6 +182,7 @@ Arch_Linux_Riced/
 │   ├── stow_smoke.py
 │   └── validate.py
 ├── docs/
+│   ├── ANIMATED_ASSETS.md
 │   ├── ANIMATED_HYPRLOCK_PREVIEW.md
 │   ├── DESKTOP_CONFIGURATION.md
 │   ├── GREETER_WALLPAPER_RECOVERY.md
@@ -217,6 +225,7 @@ Arch_Linux_Riced/
 ├── systemd/                              # Separate optional user service
 │   └── .config/systemd/user/proton-pass-ssh-agent.service
 ├── tests/
+│   ├── test_fetch_assets.py
 │   ├── test_network_sparkline.py
 │   └── test_regreet_theme.py
 ├── waybar/                               # Stow
