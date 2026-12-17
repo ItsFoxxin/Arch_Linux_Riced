@@ -18,7 +18,12 @@ touch the network and never write anywhere except the paths they are given.
       compared with IDENT again; if it differs, the swap is undone. Where
       RENAME_EXCHANGE is unavailable the identity is re-checked immediately
       before an ordinary rename (a microsecond window remains there).
-      exit 0 replaced | 4 DST is not the expected file (nothing replaced) | 1 error
+      exit 0 replaced | 4 DST is not the expected file (nothing replaced, the
+      swap was undone or never happened) | 1 error
+      exit 5 RECOVERY FAILED: the swap happened, the displaced file was not the
+      expected one and undoing the swap also failed. DST now holds SRC's content
+      and the unexpected file is still at SRC. Nothing is deleted; both paths and
+      the errno are printed on stderr and the caller MUST keep SRC.
 
   lock PATH SECONDS
       Open PATH without following symlinks and without blocking, require a
@@ -29,6 +34,12 @@ touch the network and never write anywhere except the paths they are given.
 
   ident PATH
       Print dev:ino:size:mtime for PATH (no symlink following); exit 1 if absent.
+
+Test seam (tests only; unset in normal use): FOX_DEN_FSOP_TEST_SEAM is a
+comma-separated list of "race" (replace DST with a different file after the
+identity check and before the exchange) and "fail-exchange:N" (the Nth
+RENAME_EXCHANGE call returns EIO without touching the filesystem). It exists so
+the rollback paths can be tested deterministically.
 
 Threat model: a trusted, user-controlled directory and a stable lock pathname.
 This is not a defence against an arbitrary same-user process rewriting the
@@ -55,8 +66,25 @@ def ident(st):
     return f"{st.st_dev}:{st.st_ino}:{st.st_size}:{ns // 10**9}.{ns % 10**9:09d}"
 
 
+EXCHANGE_CALLS = 0
+
+
+def seam(name):
+    """Return the argument of a test-seam entry (True when it has none), or None."""
+    for item in os.environ.get("FOX_DEN_FSOP_TEST_SEAM", "").split(","):
+        key, _, value = item.partition(":")
+        if key == name:
+            return value or True
+    return None
+
+
 def renameat2(src, dst, flags):
     """Return 0 on success or the errno of the failure."""
+    global EXCHANGE_CALLS
+    if flags & RENAME_EXCHANGE:
+        EXCHANGE_CALLS += 1
+        if str(EXCHANGE_CALLS) == seam("fail-exchange"):
+            return errno.EIO
     libc = ctypes.CDLL(None, use_errno=True)
     fn = getattr(libc, "renameat2", None)
     if fn is None:
@@ -102,6 +130,11 @@ def cmd_swap(src, dst, expected):
         return 4
     if not stat.S_ISREG(st.st_mode) or ident(st) != expected:
         return 4
+    if seam("race"):
+        racer = f"{dst}.fsop-race-{os.getpid()}"
+        with open(racer, "w") as handle:
+            handle.write("file that appeared during the swap")
+        os.replace(racer, dst)
     err = renameat2(src, dst, RENAME_EXCHANGE)
     if err == 0:
         try:
@@ -109,7 +142,12 @@ def cmd_swap(src, dst, expected):
         except OSError:
             displaced = None
         if displaced is None or not stat.S_ISREG(displaced.st_mode) or ident(displaced) != expected:
-            renameat2(src, dst, RENAME_EXCHANGE)  # put back what was there
+            back = renameat2(src, dst, RENAME_EXCHANGE)  # put back what was there
+            if back != 0:
+                say(f"fsop: RECOVERY FAILED: {dst} now holds the new file but it held an "
+                    f"unexpected file that is preserved at {src}; undoing the swap failed: "
+                    f"{os.strerror(back)}. Nothing was deleted.")
+                return 5
             return 4
         return 0
     if err not in UNSUPPORTED:

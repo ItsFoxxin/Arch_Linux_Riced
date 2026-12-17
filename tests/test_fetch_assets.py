@@ -714,6 +714,114 @@ class FetchAssetsTests(unittest.TestCase):
         self.assertEqual(f.run("--only", "desktop-max").returncode, 0)
         self.assertNotIn("LOCK-FD-LEAKED", f.curl_log.read_text())
 
+    # ---- PR #23 review R-02: exact-target link creation -----------------------
+    def raced_ln(self, f, kind, which):
+        """An ln stand-in that, once, makes the link's destination name a directory
+        (kind 'dir') or a symlink to one ('symlink') immediately before the real ln
+        runs. `which` is 'hard' for the backup link or 'soft' for the legacy symlink."""
+        elsewhere = f.tmp / "elsewhere"
+        elsewhere.mkdir(exist_ok=True)
+        make = f'mkdir -- "$last"' if kind == "dir" else f'ln -s -- "{elsewhere}" "$last"'
+        real_ln = shutil.which("ln")
+        once = f.tmp / "raced-once"
+        guard = '[[ "$1" != -s ]]' if which == "hard" else '[[ "$1" == -s ]]'
+        make = make.replace('ln -s -- ', f'"{real_ln}" -s -- ')
+        self.fake_tool(f, "ln", f'last="${{@: -1}}"\nif {guard} && [[ ! -e "{once}" ]]; then : > "{once}"; {make}; fi\nexec "{real_ln}" "$@"')
+        return elsewhere
+
+    def test_backup_link_never_nests_inside_a_directory_that_appears_at_its_name(self):
+        for kind in ("dir", "symlink"):
+            with self.subTest(kind=kind):
+                f = Fixture(self)
+                f.dest.mkdir()
+                self.fake_tool(f, "date", "echo 20260101T000000Z")
+                (f.dest / "max.mp4").write_bytes(b"the original")
+                elsewhere = self.raced_ln(f, kind, "hard")
+                result = f.run("--only", "desktop-max", "--force")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(list(elsewhere.iterdir()), [], "a link was created inside the directory")
+                raced = [p for p in f.dest.glob("max.mp4.replaced-*") if p.is_dir() or p.is_symlink()]
+                self.assertEqual(len(raced), 1, "the raced directory or symlink must be preserved")
+                if kind == "dir":
+                    self.assertEqual(list(raced[0].iterdir()), [], "nothing may be nested in the raced directory")
+                backups = [p for p in f.dest.glob("max.mp4.replaced-*") if p.is_file() and not p.is_symlink()]
+                self.assertEqual([p.read_bytes() for p in backups], [b"the original"])
+                self.assertTrue(backups[0].name.endswith("-1"), "the collision is retried under a new name")
+                self.assertEqual((f.dest / "max.mp4").read_bytes(), Fixture.CONTENT["desktop-max"])
+                self.assertEqual(f.leftovers(), [])
+
+    def test_legacy_symlink_never_nests_inside_a_directory_that_appears_at_its_name(self):
+        for kind in ("dir", "symlink"):
+            with self.subTest(kind=kind):
+                f = Fixture(self)
+                f.dest.mkdir()
+                elsewhere = self.raced_ln(f, kind, "soft")
+                result = f.run("--only", "desktop-max")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("appeared during installation; left unchanged", result.stdout)
+                self.assertEqual(list(elsewhere.iterdir()), [], "a symlink was created inside the directory")
+                legacy = f.dest / "legacy_max"
+                if kind == "dir":
+                    self.assertTrue(legacy.is_dir() and not legacy.is_symlink())
+                    self.assertEqual(list(legacy.iterdir()), [])
+                else:
+                    self.assertTrue(legacy.is_symlink())
+                    self.assertEqual(os.readlink(legacy), str(elsewhere))
+                self.assertEqual((f.dest / "max.mp4").read_bytes(), Fixture.CONTENT["desktop-max"])
+
+    # ---- PR #23 review R-01: a failed rollback must never delete recovery files ---
+    def raced_force_install(self, seam):
+        f = Fixture(self)
+        f.dest.mkdir()
+        (f.dest / "max.mp4").write_bytes(b"the original")
+        result = f.run("--only", "desktop-max", "--force", env={"FOX_DEN_FSOP_TEST_SEAM": seam})
+        return f, result
+
+    def test_successful_rollback_is_a_refusal_that_leaves_the_raced_file_and_cleans_up(self):
+        f, result = self.raced_force_install("race")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("REFUSED   max.mp4 was created or changed by something else", result.stderr)
+        self.assertNotIn("RECOVERY", result.stderr)
+        self.assertNotIn("INSTALLED", result.stdout)
+        self.assertEqual((f.dest / "max.mp4").read_bytes(), b"file that appeared during the swap")
+        self.assertEqual(list(f.dest.glob("max.mp4.replaced-*")), [], "our own now-unneeded backup link is removed")
+        self.assertEqual(f.leftovers(), [])
+
+    def test_failed_rollback_keeps_every_recovery_artifact_and_reports_it_accurately(self):
+        f, result = self.raced_force_install("race,fail-exchange:2")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("RECOVERY FAILED", result.stderr)
+        self.assertNotIn("INSTALLED", result.stdout)
+        self.assertNotIn("BACKUP", result.stdout, "must not claim a successful preservation")
+        self.assertNotIn("REFUSED", result.stderr, "a failed recovery is not a clean refusal")
+        work = [p for p in f.dest.iterdir() if p.name.startswith(".fetch-assets.") and p.name != ".fetch-assets.lock"]
+        self.assertEqual(len(work), 1, "the work directory is kept")
+        displaced = work[0] / "max.mp4.part"
+        self.assertEqual(displaced.read_bytes(), b"file that appeared during the swap")
+        backups = list(f.dest.glob("max.mp4.replaced-*"))
+        self.assertEqual([b.read_bytes() for b in backups], [b"the original"])
+        self.assertEqual((f.dest / "max.mp4").read_bytes(), Fixture.CONTENT["desktop-max"])
+        self.assertIn(str(displaced), result.stderr)
+        self.assertIn(str(backups[0]), result.stderr)
+        self.assertIn(str(work[0]), result.stderr)
+        # The lock was released: another run is not blocked.
+        self.assertEqual(f.run("--only", "desktop-static", env={"FOX_DEN_LOCK_TIMEOUT": "1"}).returncode, 0)
+
+    def test_backup_children_do_not_inherit_the_lock_descriptor(self):
+        f = Fixture(self)
+        f.dest.mkdir()
+        (f.dest / "max.mp4").write_bytes(b"the original")
+        log = f.tmp / "children.log"
+        real = {n: shutil.which(n) for n in ("ln", "cp", "cmp", "sha256sum", "stat")}
+        for name in ("cp", "cmp", "sha256sum", "stat"):
+            self.fake_tool(f, name, f'[[ -e /proc/$$/fd/9 ]] && echo "LEAK-{name}" >> "{log}"\nexec "{real[name]}" "$@"')
+        # No hard links here, so the backup is made by the cp/cmp fallback.
+        self.fake_tool(f, "ln", f'[[ -e /proc/$$/fd/9 ]] && echo "LEAK-ln" >> "{log}"\n[[ "$1" == -s ]] && exec "{real["ln"]}" "$@"\nexit 1')
+        result = f.run("--only", "desktop-max", "--force")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([p.read_bytes() for p in f.dest.glob("max.mp4.replaced-*")], [b"the original"])
+        self.assertFalse(log.exists() and log.read_text(), log.read_text() if log.exists() else "")
+
 
 class DestinationMutationTests(unittest.TestCase):
     """The destination changes while an asset is being staged (the fake curl does it)."""
@@ -867,6 +975,43 @@ class FsopHelperTests(unittest.TestCase):
         self.assertEqual(self.run_fsop("swap", str(src), str(dst), ident).returncode, 4)
         self.assertEqual(dst.read_text(), "old edited")
 
+    def test_swap_undoes_itself_and_reports_a_refusal_when_a_raced_file_is_displaced(self):
+        src, dst = self.tmp / "src", self.tmp / "dst"
+        dst.write_text("old")
+        ident = self.run_fsop("ident", str(dst)).stdout.strip()
+        src.write_text("new")
+        result = self.run_seamed("race", "swap", str(src), str(dst), ident)
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertEqual(dst.read_text(), "file that appeared during the swap")
+        self.assertEqual(src.read_text(), "new")
+
+    def test_swap_reports_a_distinct_status_when_the_rollback_itself_fails(self):
+        src, dst = self.tmp / "src", self.tmp / "dst"
+        dst.write_text("old")
+        ident = self.run_fsop("ident", str(dst)).stdout.strip()
+        src.write_text("new")
+        result = self.run_seamed("race,fail-exchange:2", "swap", str(src), str(dst), ident)
+        self.assertEqual(result.returncode, 5, result.stderr)
+        self.assertIn("RECOVERY FAILED", result.stderr)
+        self.assertIn(str(src), result.stderr)
+        self.assertIn(str(dst), result.stderr)
+        # The swap stood and nothing was deleted: the unexpected file is still at src.
+        self.assertEqual(dst.read_text(), "new")
+        self.assertEqual(src.read_text(), "file that appeared during the swap")
+
+    def test_a_failed_first_exchange_is_a_plain_error_that_changes_nothing(self):
+        src, dst = self.tmp / "src", self.tmp / "dst"
+        dst.write_text("old")
+        ident = self.run_fsop("ident", str(dst)).stdout.strip()
+        src.write_text("new")
+        result = self.run_seamed("fail-exchange:1", "swap", str(src), str(dst), ident)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual((dst.read_text(), src.read_text()), ("old", "new"))
+
+    def run_seamed(self, seam, *args):
+        return subprocess.run(["python3", "-I", str(self.FSOP), *args], capture_output=True, text=True,
+                              env={**os.environ, "FOX_DEN_FSOP_TEST_SEAM": seam})
+
     def test_lock_helper_refuses_symlink_and_fifo_quickly_and_releases_on_exit(self):
         link = self.tmp / "link.lock"
         link.symlink_to(self.tmp / "target")
@@ -940,10 +1085,10 @@ class EncodeDesktopTests(unittest.TestCase):
                         "sine=duration=1", "-c:v", "libx264", "-c:a", "aac", "-shortest",
                         str(self.source)], check=True)
 
-    def encode(self, *args, hook=None):
+    def encode(self, *args, hook=None, extra_env=None):
         """Run the encoder. `hook` is bash run by a stand-in ffmpeg while it is
         encoding, so the destination can be mutated at a deterministic moment."""
-        env = os.environ.copy()
+        env = {**os.environ, **(extra_env or {})}
         if hook:
             shim = self.tmp / "bin"
             shim.mkdir(exist_ok=True)
@@ -1019,6 +1164,33 @@ class EncodeDesktopTests(unittest.TestCase):
         self.assertIn("Wrote", result.stdout)
         self.assertNotEqual(out.read_bytes(), b"rewritten during encode")
         self.assertEqual(self.debris(), [])
+
+    def test_successful_rollback_is_reported_as_a_refusal_and_leaves_no_debris(self):
+        out = self.tmp / "out.mp4"
+        out.write_bytes(b"old derived output")
+        result = self.encode("--output", str(out), "--size", "320x180", "--force",
+                             extra_env={"FOX_DEN_FSOP_TEST_SEAM": "race"})
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("changed while it was being replaced", result.stderr)
+        self.assertNotIn("RECOVERY", result.stderr)
+        self.assertNotIn("Wrote", result.stdout)
+        self.assertEqual(out.read_bytes(), b"file that appeared during the swap")
+        self.assertEqual(self.debris(), [])
+
+    def test_failed_rollback_keeps_the_displaced_file_and_says_where_it_is(self):
+        out = self.tmp / "out.mp4"
+        out.write_bytes(b"old derived output")
+        result = self.encode("--output", str(out), "--size", "320x180", "--force",
+                             extra_env={"FOX_DEN_FSOP_TEST_SEAM": "race,fail-exchange:2"})
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("RECOVERY FAILED", result.stderr)
+        self.assertNotIn("Wrote", result.stdout)
+        kept = [self.tmp / name for name in self.debris()]
+        self.assertEqual(len(kept), 1, "the temporary file holding the displaced file is kept")
+        self.assertEqual(kept[0].read_bytes(), b"file that appeared during the swap")
+        self.assertIn(str(kept[0]), result.stderr)
+        self.assertNotEqual(out.read_bytes(), b"file that appeared during the swap")
+        self.assertGreater(out.stat().st_size, 1000, "the output holds the new encode")
 
     def test_ffprobe_and_encoder_ran_for_real(self):
         # Guards T-04: a green run must mean FFmpeg actually encoded something.

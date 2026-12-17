@@ -34,6 +34,10 @@
 # that is reserved atomically; if the backup cannot be made, the file is not
 # replaced. Only regular files are ever replaced: symlinks, directories and other
 # objects are refused.
+#
+# If a forced swap displaced an unexpected file and could not be undone
+# (fsop.py swap status 5), the work directory and the backup are KEPT, the paths
+# are printed, and the run stops with status 1; nothing is deleted.
 set -Eeuo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -178,8 +182,10 @@ if ((only_given)); then
 fi
 [[ -z "$from_dir" || -d "$from_dir" ]] || die "--from directory not found: $from_dir"
 
-hash_of() { sha256sum -- "$1" | cut -d' ' -f1; }
-size_of() { stat -c %s -- "$1"; }
+# Descriptor 9 (the installer lock, see below) is closed in every child that can
+# run for a while, so no child can outlive a hard-killed installer holding the lock.
+hash_of() { sha256sum -- "$1" 9>&- | cut -d' ' -f1; }
+size_of() { stat -c %s -- "$1" 9>&-; }
 
 # True when file $1 is a regular file matching size $2 and checksum $3.
 file_ok() {
@@ -259,11 +265,13 @@ fi
 # path with O_NOFOLLOW|O_NONBLOCK, requires a regular file and flocks it within a
 # bounded time. The helper keeps the lock for as long as descriptor 9 (the write
 # end of its stdin) stays open, so the lock also ends if this script is killed.
-# Descriptor 9 is closed in curl and cp so they cannot extend the lock's life.
+# Descriptor 9 is closed in curl, cp, cmp, ln, sha256sum, stat and the fsop.py
+# helpers so they cannot extend the lock's life; only instantaneous utilities
+# (mktemp, chmod, rm, date, readlink) still inherit it.
 lock="$dest/.fetch-assets.lock"
 lock_timeout="${FOX_DEN_LOCK_TIMEOUT:-300}"
 [[ "$lock_timeout" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "FOX_DEN_LOCK_TIMEOUT must be a number of seconds"
-fsop() { python3 -I "$script_dir/fsop.py" "$@"; }
+fsop() { python3 -I "$script_dir/fsop.py" "$@" 9>&-; }
 ident_of() { fsop ident "$1" 2>/dev/null; }
 coproc LOCKER { exec python3 -I "$script_dir/fsop.py" lock "$lock" "$lock_timeout"; }
 lock_pid="$LOCKER_PID"
@@ -282,8 +290,13 @@ case "$lock_reply" in
     *) die "cannot take the install lock (helper failed)" ;;
 esac
 work="$(mktemp -d -- "$dest/.fetch-assets.XXXXXX")"
+keep_work=0 # set when the work directory holds the only copy of a displaced file
 cleanup() {
-    rm -rf -- "$work"
+    if ((keep_work)); then
+        printf 'fetch-assets: kept %s because it holds a file that must be recovered\n' "$work" >&2
+    else
+        rm -rf -- "$work"
+    fi
     exec 9>&- # end of input tells the lock helper to release and exit
     wait "$lock_pid" 2>/dev/null || true
 }
@@ -320,7 +333,10 @@ make_backup() {
         ((n == 0)) || candidate+="-$n"
         ((++n))
         if [[ -e "$candidate" || -L "$candidate" ]]; then continue; fi
-        if ln -- "$target" "$candidate" 2>/dev/null; then
+        # -T: $candidate is the exact new name, never "a directory to link into", so a
+        # directory (or symlink to one) that appears there makes ln fail instead of
+        # creating a link inside it.
+        if ln -T -- "$target" "$candidate" 2>/dev/null 9>&-; then
             # We created this link, so it is ours to remove if it is the wrong file.
             if [[ "$(ident_of "$candidate")" == "$expected" ]]; then printf '%s' "$candidate"; return 0; fi
             rm -f -- "$candidate"; return 4
@@ -329,8 +345,8 @@ make_backup() {
         # No hard links here: reserve the name, then copy into our own file.
         if ! ( set -C; : >"$candidate" ) 2>/dev/null; then continue; fi
         if [[ "$(ident_of "$target")" == "$expected" ]] \
-           && cp -p -- "$target" "$candidate" 2>/dev/null \
-           && cmp -s -- "$target" "$candidate" \
+           && cp -p -- "$target" "$candidate" 2>/dev/null 9>&- \
+           && cmp -s -- "$target" "$candidate" 9>&- \
            && [[ "$(ident_of "$target")" == "$expected" ]]; then
             printf '%s' "$candidate"; return 0
         fi
@@ -390,7 +406,13 @@ link_legacy() { # index
     elif [[ -e "$link" ]]; then
         printf 'NOTE      legacy file %s kept as-is (original preserved)\n' "${legacies[i]}"
     else
-        ln -s -- "${names[i]}" "$link" && printf 'LINKED    %s -> %s\n' "${legacies[i]}" "${names[i]}"
+        # -T: never create the link inside a directory (or symlinked directory) that
+        # appeared at this name after the checks above; ln then fails and we leave it.
+        if ln -s -T -- "${names[i]}" "$link" 2>/dev/null 9>&-; then
+            printf 'LINKED    %s -> %s\n' "${legacies[i]}" "${names[i]}"
+        else
+            printf 'NOTE      legacy name %s appeared during installation; left unchanged\n' "${legacies[i]}"
+        fi
     fi
 }
 
@@ -438,6 +460,19 @@ for i in "${!ids[@]}"; do
             rm -f -- "$part"; ((++failures)); continue
         fi
         irc=0; fsop swap "$part" "$target" "$before" || irc=$?
+        if ((irc == 5)); then
+            # The swap could not be undone: $target holds the new file and the
+            # unexpected file it displaced is at $part. Keep both that file (the work
+            # directory) and the backup; delete nothing and stop.
+            keep_work=1
+            printf 'RECOVERY  %s: the file at %s was replaced, but it was not the file that was inspected\n' "${names[i]}" "$target" >&2
+            printf 'RECOVERY  and undoing the replacement failed. Nothing was deleted. Recover from:\n' >&2
+            printf 'RECOVERY    displaced file (what was at the target): %s\n' "$part" >&2
+            printf 'RECOVERY    backup of the file that was inspected:   %s\n' "$backup" >&2
+            printf 'RECOVERY    the target now holds the new, verified %s\n' "${names[i]}" >&2
+            printf 'fetch-assets: stopped after a failed recovery; remaining assets were not processed\n' >&2
+            exit 1
+        fi
     else
         irc=0; fsop noclobber "$part" "$target" || irc=$?
     fi

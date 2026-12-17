@@ -156,7 +156,8 @@ check_output
 rc=0
 if [[ -n "$expected" ]]; then
     fsop swap "$tmp" "$output" "$expected" || rc=$?
-    # swap leaves the replaced file at $tmp; the EXIT trap removes it.
+    # swap leaves the replaced file at $tmp; the EXIT trap removes it, except after
+    # status 5 (failed rollback), where that file is the only copy and is kept.
 else
     fsop noclobber "$tmp" "$output" || rc=$?
 fi
@@ -164,6 +165,10 @@ case "$rc" in
     0) ;;
     17) die "output appeared while encoding and was left untouched: $output (use --force to replace a derived file)" ;;
     4)  die "output changed while it was being replaced; left untouched: $output" ;;
+    5)  trap - EXIT # keep $tmp: it is the only copy of the displaced file
+        printf 'encode-desktop: RECOVERY FAILED: %s was replaced by the new encode, but it was not the file that was validated, and undoing the replacement failed. Nothing was deleted.\n' "$output" >&2
+        printf 'encode-desktop: the displaced file is preserved at: %s\n' "$tmp" >&2
+        exit 2 ;;
     *)  die "could not install $output" ;;
 esac
 trap - EXIT
